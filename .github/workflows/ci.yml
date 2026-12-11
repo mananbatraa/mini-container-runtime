@@ -53,7 +53,9 @@ jobs:
         run: go mod download
       - name: All tests as root
         # MCR_REQUIRE_* turn "skip: needs root / cgroups" into failures, so
-        # the privileged tests can't silently stop running here.
+        # the privileged tests can't silently stop running here. An explicit
+        # bash shell adds -o pipefail, so a failing `go test | tee` fails.
+        shell: bash
         run: |
           sudo env "PATH=$PATH" "HOME=$HOME" \
             "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" "GOTOOLCHAIN=local" \
