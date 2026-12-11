@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -29,9 +28,6 @@ func (e *Error) Error() string { return e.Step + ": " + e.Message }
 // Main runs inside the new namespaces. It only returns on failure: the
 // error is written to ErrorFD for the parent and init exits non-zero.
 func Main() {
-	// Capabilities and seccomp filters are per-thread: everything from here
-	// to exec stays on this one OS thread, which is the one that execs.
-	runtime.LockOSThread()
 	errPipe := os.NewFile(ErrorFD, "init-error")
 	unix.CloseOnExec(ErrorFD)
 	err := run()

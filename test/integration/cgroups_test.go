@@ -2,6 +2,7 @@ package integration
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -86,3 +87,28 @@ func TestMemoryLimitOOMKill(t *testing.T) {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+func TestExecRunsInTheContainersCgroup(t *testing.T) {
+	requireCgroups(t)
+	startSleeper(t, "excg", "--pids-limit", "64", "-m", "64m")
+	// Inside the cgroup namespace the container's cgroup is the root.
+	if got := mustExec(t, "excg", nil, "cgroup"); got != "0::/" {
+		t.Errorf("/proc/self/cgroup = %q", got)
+	}
+	// The command is limited like the container: helper + command are
+	// counted in its pids.current while it runs.
+	id := inspect(t, "excg").ID
+	cmd := exec.Command(mcrBin, "exec", "excg", "/bin/probe", "sleep", "30")
+	cmd.Env = mcrEnv()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	waitFor(t, "3 processes in the container's cgroup", func() bool {
+		b, _ := os.ReadFile(filepath.Join(cgroupPath(id), "cgroup.procs"))
+		return len(strings.Fields(string(b))) == 3 // init, helper, command
+	})
+	if got := mustExec(t, "excg", nil, "spawn", "80"); strings.HasSuffix(got, "failed=0") {
+		t.Errorf("exec escaped the pids limit: %q", got)
+	}
+}

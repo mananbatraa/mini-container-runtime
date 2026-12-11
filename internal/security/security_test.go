@@ -271,7 +271,7 @@ func TestFilterOnRealKernel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := InstallFilter(filter); err != nil {
+		if err := InstallFilter(filter, 0); err != nil {
 			t.Skipf("seccomp unavailable: %v", err)
 		}
 		_, _, errno := unix.RawSyscall(unix.SYS_KEYCTL, 0 /* KEYCTL_GET_KEYRING_ID */, ^uintptr(0), 0)

@@ -49,7 +49,7 @@ var execNamespaces = []struct {
 
 // ExecMain is the body of the exec helper ("mcr __exec"). The host started
 // it inside the container's cgroup; it joins the container's namespaces on
-// one locked OS thread, confines that thread like the container's init and
+// one locked OS thread, confines the process like the container's init and
 // forks the command from it, so the command inherits all of that. The
 // helper itself stays outside the container's pid namespace, waits for the
 // command, forwards signals to it and exits with its status.
@@ -150,7 +150,7 @@ func startExec() (*exec.Cmd, error) {
 			// from the forking pid, and across a pid namespace it is 0.
 		},
 	}
-	// Started from this locked thread, so the child gets its namespaces,
+	// Started from the locked thread, so the child gets its namespaces,
 	// root, capabilities and seccomp filter.
 	if err := cmd.Start(); err != nil {
 		return nil, step("exec", fmt.Errorf("%s: %w", cfg.Args[0], unwrapPathError(err)))

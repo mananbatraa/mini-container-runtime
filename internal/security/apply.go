@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -22,12 +23,15 @@ func lastCap() int {
 	return len(capNames) - 1
 }
 
-// Apply confines the calling thread. Capabilities, no_new_privs and
-// seccomp filters are per-thread state, so the caller must hold
-// runtime.LockOSThread and exec (or fork the process that execs) from this
-// same thread. It runs as root before the switch to the container's user:
-// the bounding set limits what root gets back at exec, and the filter is
-// installed while CAP_SYS_ADMIN still allows it without no_new_privs.
+// Apply confines every thread of the calling process. Capabilities,
+// no_new_privs and seccomp filters are per-thread state and a Go program
+// has several threads, so each step runs on all of them (AllThreadsSyscall
+// and SECCOMP_FILTER_FLAG_TSYNC) rather than locking one thread: locking
+// would start one more OS thread, enough to fail a container started with
+// a tiny --pids-limit. It runs as root before the switch to the
+// container's user: the bounding set limits what root gets back at exec,
+// and the filter is installed while CAP_SYS_ADMIN still allows it without
+// no_new_privs. The binary must be built without cgo.
 func Apply(p Profile) error {
 	keep, err := p.Mask()
 	if err != nil {
@@ -43,11 +47,11 @@ func Apply(p Profile) error {
 		if keep&(1<<uint(c)) != 0 {
 			continue
 		}
-		if err := unix.Prctl(unix.PR_CAPBSET_DROP, uintptr(c), 0, 0, 0); err != nil && !errors.Is(err, unix.EINVAL) {
+		if err := allThreads(unix.SYS_PRCTL, unix.PR_CAPBSET_DROP, uintptr(c)); err != nil && !errors.Is(err, unix.EINVAL) {
 			return fmt.Errorf("drop capability %d from the bounding set: %w", c, err)
 		}
 	}
-	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil && !errors.Is(err, unix.EINVAL) {
+	if err := allThreads(unix.SYS_PRCTL, unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL); err != nil && !errors.Is(err, unix.EINVAL) {
 		return fmt.Errorf("clear ambient capabilities: %w", err)
 	}
 	// Nothing may be inherited across exec beyond what the bounding set allows.
@@ -57,29 +61,44 @@ func Apply(p Profile) error {
 		return fmt.Errorf("capget: %w", err)
 	}
 	data[0].Inheritable, data[1].Inheritable = 0, 0
-	if err := unix.Capset(&hdr, &data[0]); err != nil {
+	hdr.Pid = 0 // each thread sets its own
+	if err := allThreads(unix.SYS_CAPSET, uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data[0]))); err != nil {
 		return fmt.Errorf("capset: %w", err)
 	}
 	if p.NoNewPrivileges {
-		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		if err := allThreads(unix.SYS_PRCTL, unix.PR_SET_NO_NEW_PRIVS, 1); err != nil {
 			return fmt.Errorf("set no_new_privs: %w", err)
 		}
 	}
 	if filter != nil {
-		if err := InstallFilter(filter); err != nil {
+		if err := InstallFilter(filter, unix.SECCOMP_FILTER_FLAG_TSYNC); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// InstallFilter loads a seccomp program on the calling thread only (no
-// TSYNC): it is inherited by processes forked or exec'd from this thread.
-func InstallFilter(filter []unix.SockFilter) error {
+// allThreads runs a syscall with up to two arguments (the rest zero, as
+// prctl requires) on every thread of the process.
+func allThreads(trap, a1, a2 uintptr) error {
+	_, _, errno := syscall.AllThreadsSyscall6(trap, a1, a2, 0, 0, 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// InstallFilter loads a seccomp program. With flags 0 it applies to the
+// calling thread only; with SECCOMP_FILTER_FLAG_TSYNC to every thread.
+// Either way it is inherited by children and kept across exec.
+func InstallFilter(filter []unix.SockFilter, flags uintptr) error {
 	prog := unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
-	_, _, errno := unix.RawSyscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, 0, uintptr(unsafe.Pointer(&prog)))
+	r, _, errno := unix.RawSyscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, flags, uintptr(unsafe.Pointer(&prog)))
 	if errno != 0 {
 		return fmt.Errorf("install seccomp filter: %w", errno)
+	}
+	if r != 0 { // TSYNC: the id of a thread that could not be synchronised
+		return fmt.Errorf("install seccomp filter: thread %d could not be synchronised", r)
 	}
 	return nil
 }
