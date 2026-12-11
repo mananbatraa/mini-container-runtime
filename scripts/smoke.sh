@@ -46,9 +46,17 @@ else
   echo "skip cgroup checks: no cgroup v2 memory controller here"
 fi
 check "non-root user"             "uid=65534"       "$MCR" run --rm -u nobody busybox:1.37 id
+check "seccomp filter on"         "Seccomp:	2"       "$MCR" run --rm alpine:3.20 grep Seccomp: /proc/self/status
+check "privileged mount"          "ok"              "$MCR" run --rm --privileged alpine:3.20 sh -c 'mount -t tmpfs tmpfs /mnt && echo ok'
 "$MCR" run -d --name smoke-bg alpine:3.20 sh -c 'echo hello-from-bg; sleep 60' >/dev/null
 sleep 1
 check "ps shows detached"         "smoke-bg"        "$MCR" ps
 check "logs"                      "hello-from-bg"   "$MCR" logs smoke-bg
+check "exec sees the container"   "3.20"            "$MCR" exec smoke-bg cat /etc/alpine-release
+check "exec shares pid ns"        "sleep 60"        "$MCR" exec smoke-bg ps
+check "exec exit code"            "code=5"          bash -c "\"$MCR\" exec smoke-bg sh -c 'exit 5'; echo code=\$?"
+check "exec stdin"                "from-stdin"      bash -c "echo from-stdin | \"$MCR\" exec -i smoke-bg cat"
+check "default caps"              "a80425fb"        "$MCR" exec smoke-bg grep CapBnd /proc/self/status
+check "seccomp blocks mount"      "denied"          "$MCR" exec smoke-bg mount -t tmpfs tmpfs /mnt
 check "rm -f"                     "smoke-bg"        "$MCR" rm -f smoke-bg
 echo "smoke: $pass checks passed"

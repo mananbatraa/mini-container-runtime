@@ -16,6 +16,11 @@ func main() {
 		initproc.Main()
 		return
 	}
+	// Joining a running container (mcr exec).
+	if len(os.Args) > 1 && os.Args[1] == container.ExecArg {
+		initproc.ExecMain()
+		return
+	}
 	os.Exit(cli.Main(os.Args[1:], cli.Env{
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv,
 	}))

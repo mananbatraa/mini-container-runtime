@@ -207,3 +207,14 @@ func TestParseSecurity(t *testing.T) {
 		t.Fatalf("run flags: %+v %v", o, err)
 	}
 }
+
+func TestExecUsageErrors(t *testing.T) {
+	for _, args := range [][]string{{"exec"}, {"exec", "ctr"}, {"exec", "--bogus", "ctr", "sh"}} {
+		if _, errOut, code := runCLI(t, nil, args...); code != 2 {
+			t.Errorf("%v: code %d, stderr %q", args, code, errOut)
+		}
+	}
+	if _, errOut, code := runCLI(t, nil, "exec", "-h"); code != 0 || !strings.Contains(errOut, "Usage: mcr exec") {
+		t.Errorf("exec -h: %d %q", code, errOut)
+	}
+}

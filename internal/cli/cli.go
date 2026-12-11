@@ -55,6 +55,8 @@ Commands:
   rmi IMAGE...          Remove images
   run [OPTIONS] IMAGE [COMMAND [ARG...]]
                         Create and start a container
+  exec [OPTIONS] CONTAINER COMMAND [ARG...]
+                        Run a command in a running container
   ps [-a]               List containers
   stop [-t SECONDS] CONTAINER...
   kill [-s SIGNAL] CONTAINER...
@@ -113,6 +115,8 @@ func Main(args []string, env Env) int {
 		err = a.rmi(rest)
 	case "run":
 		code, err = a.run(rest)
+	case "exec":
+		code, err = a.exec(rest)
 	case "ps":
 		err = a.ps(rest)
 	case "stop":
@@ -155,6 +159,15 @@ func Main(args []string, env Env) int {
 }
 
 type usageError struct{ error }
+
+// parseError marks a flag parsing failure as a usage error (exit 2); -h
+// passes through as flag.ErrHelp (exit 0).
+func parseError(err error) error {
+	if errors.Is(err, flag.ErrHelp) {
+		return err
+	}
+	return usageError{err}
+}
 
 type codeError struct {
 	error
@@ -238,7 +251,7 @@ func (a *app) pull(args []string) error {
 	fs := a.flagSet("pull", "[--platform os/arch] IMAGE")
 	platform := fs.String("platform", "", "pull for this platform instead of the host's")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return parseError(err)
 	}
 	if fs.NArg() != 1 {
 		return usageError{errors.New("expected exactly one image")}
@@ -257,7 +270,7 @@ func (a *app) images(args []string) error {
 	fs := a.flagSet("images", "[-q]")
 	quiet := fs.Bool("q", false, "only print image IDs")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return parseError(err)
 	}
 	store, err := a.imageStore()
 	if err != nil {
@@ -290,7 +303,7 @@ func (a *app) images(args []string) error {
 func (a *app) rmi(args []string) error {
 	fs := a.flagSet("rmi", "IMAGE...")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return parseError(err)
 	}
 	if fs.NArg() == 0 {
 		return usageError{errors.New("expected at least one image")}

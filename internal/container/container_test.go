@@ -12,6 +12,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/cgroups"
 	"github.com/mananbatraa/mini-container-runtime/internal/image"
 	"github.com/mananbatraa/mini-container-runtime/internal/oci"
+	"github.com/mananbatraa/mini-container-runtime/internal/security"
 )
 
 func TestMergeArgs(t *testing.T) {
@@ -221,5 +222,38 @@ func TestLayerInUse(t *testing.T) {
 	}
 	if !r.LayerInUse(img.DiffIDs[0]) || r.LayerInUse(digestT("sha256:"+strings.Repeat("02", 32))) {
 		t.Fatal("LayerInUse wrong")
+	}
+}
+
+func TestExecConfig(t *testing.T) {
+	c := &Container{
+		Config: Config{
+			Name: "web", Env: []string{"PATH=/bin", "A=1"}, Cwd: "/app", User: "app", Hostname: "h",
+			Security: security.Profile{Capabilities: []string{"CAP_KILL"}, NoNewPrivileges: true},
+		},
+		State: State{Status: Running, Pid: 42, PidStart: 99},
+	}
+	cfg, err := ExecConfig(c, ExecOptions{Args: []string{"sh"}, Env: []string{"A=2", "B=3"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Pid != 42 || cfg.PidStart != 99 || cfg.Cwd != "/app" || cfg.User != "app" || cfg.Hostname != "h" {
+		t.Fatalf("defaults from the container: %+v", cfg)
+	}
+	if strings.Join(cfg.Env, " ") != "PATH=/bin A=2 B=3" {
+		t.Fatalf("env: %v", cfg.Env)
+	}
+	if !cfg.Security.NoNewPrivileges || len(cfg.Security.Capabilities) != 1 {
+		t.Fatalf("exec must inherit the container's security profile: %+v", cfg.Security)
+	}
+	cfg, err = ExecConfig(c, ExecOptions{Args: []string{"id"}, Cwd: "/tmp", User: "0"})
+	if err != nil || cfg.Cwd != "/tmp" || cfg.User != "0" {
+		t.Fatalf("overrides: %+v %v", cfg, err)
+	}
+	if _, err := ExecConfig(c, ExecOptions{}); err == nil {
+		t.Error("empty command accepted")
+	}
+	if _, err := ExecConfig(c, ExecOptions{Args: []string{"x"}, Cwd: "rel"}); err == nil {
+		t.Error("relative cwd accepted")
 	}
 }

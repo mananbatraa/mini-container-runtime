@@ -64,7 +64,7 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 	fs.Var(&securityOpts, "security-opt", "seccomp=unconfined or no-new-privileges (repeatable)")
 	fs.BoolVar(&privileged, "privileged", false, "all capabilities and no seccomp filter")
 	if err := fs.Parse(args); err != nil {
-		return nil, err
+		return nil, parseError(err)
 	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "entrypoint" {
@@ -83,17 +83,7 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 			o.create.Entrypoint = []string{entrypoint}
 		}
 	}
-	for _, kv := range env {
-		if !strings.Contains(kv, "=") {
-			// Docker semantics: "-e NAME" copies the variable from the caller.
-			if v := a.env.Getenv(kv); v != "" {
-				kv += "=" + v
-			} else {
-				continue
-			}
-		}
-		o.create.Env = append(o.create.Env, kv)
-	}
+	o.create.Env = a.expandEnv(env)
 	if memory != "" {
 		n, err := units.ParseBytes(memory)
 		if err != nil {
@@ -274,6 +264,80 @@ func (a *app) run(args []string) (int, error) {
 	return code, nil
 }
 
+func (a *app) exec(args []string) (int, error) {
+	fs := a.flagSet("exec", "[OPTIONS] CONTAINER COMMAND [ARG...]")
+	var (
+		o           container.ExecOptions
+		env         stringList
+		interactive bool
+	)
+	fs.Var(&env, "e", "set an environment variable KEY=VALUE (repeatable)")
+	fs.StringVar(&o.Cwd, "w", "", "working directory (default: the container's)")
+	fs.StringVar(&o.User, "u", "", "user[:group] (default: the container's)")
+	fs.BoolVar(&interactive, "i", false, "keep stdin attached")
+	if err := fs.Parse(args); err != nil {
+		return 0, parseError(err)
+	}
+	if fs.NArg() < 2 {
+		return 0, usageError{errors.New("expected a container and a command")}
+	}
+	o.Args = fs.Args()[1:]
+	o.Env = a.expandEnv(env)
+	if os.Geteuid() != 0 {
+		return 0, errors.New("exec needs root (joining namespaces)")
+	}
+	rt, err := a.runtime()
+	if err != nil {
+		return 0, err
+	}
+	c, err := rt.Containers.Find(fs.Arg(0))
+	if err != nil {
+		return 0, err
+	}
+	stdio := container.Stdio{In: nil, Out: a.env.Stdout, Err: a.env.Stderr}
+	if interactive {
+		stdio.In = a.env.Stdin
+	}
+	// Forward signals from the moment the helper exists.
+	sigs := make(chan os.Signal, 8)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2)
+	defer signal.Stop(sigs)
+	p, err := rt.Exec(c, o, stdio)
+	if err != nil {
+		return 0, codeError{err, exitInitError}
+	}
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case s := <-sigs:
+				_ = syscall.Kill(p.Pid(), s.(syscall.Signal))
+			case <-done:
+				return
+			}
+		}
+	}()
+	code, err := p.Wait()
+	close(done)
+	return code, err
+}
+
+// expandEnv applies Docker's "-e NAME copies the caller's variable" rule.
+func (a *app) expandEnv(list []string) []string {
+	var out []string
+	for _, kv := range list {
+		if !strings.Contains(kv, "=") {
+			v := a.env.Getenv(kv)
+			if v == "" {
+				continue
+			}
+			kv += "=" + v
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func (a *app) resolveImage(ctx context.Context, store *image.Store, o *runOptions) (*image.Image, error) {
 	if o.pull != "always" {
 		img, err := store.Get(o.create.ImageRef)
@@ -316,7 +380,7 @@ func (a *app) ps(args []string) error {
 	all := fs.Bool("a", false, "show all containers (default: running only)")
 	quiet := fs.Bool("q", false, "only print container IDs")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return parseError(err)
 	}
 	rt, err := a.runtime()
 	if err != nil {
@@ -419,7 +483,7 @@ func (a *app) stop(args []string) error {
 	fs := a.flagSet("stop", "[-t SECONDS] CONTAINER...")
 	timeout := fs.Int("t", 10, "seconds to wait after SIGTERM before SIGKILL")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return parseError(err)
 	}
 	if fs.NArg() == 0 {
 		return usageError{errors.New("expected at least one container")}
@@ -433,7 +497,7 @@ func (a *app) kill(args []string) error {
 	fs := a.flagSet("kill", "[-s SIGNAL] CONTAINER...")
 	sigName := fs.String("s", "KILL", "signal to send")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return parseError(err)
 	}
 	sig, err := parseSignal(*sigName)
 	if err != nil {
@@ -451,7 +515,7 @@ func (a *app) rm(args []string) error {
 	fs := a.flagSet("rm", "[-f] CONTAINER...")
 	force := fs.Bool("f", false, "kill the container first if it is running")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return parseError(err)
 	}
 	if fs.NArg() == 0 {
 		return usageError{errors.New("expected at least one container")}
@@ -464,7 +528,7 @@ func (a *app) rm(args []string) error {
 func (a *app) logs(args []string) error {
 	fs := a.flagSet("logs", "CONTAINER")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return parseError(err)
 	}
 	if fs.NArg() != 1 {
 		return usageError{errors.New("expected one container")}
@@ -492,7 +556,7 @@ func (a *app) logs(args []string) error {
 func (a *app) inspect(args []string) error {
 	fs := a.flagSet("inspect", "CONTAINER")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return parseError(err)
 	}
 	if fs.NArg() != 1 {
 		return usageError{errors.New("expected one container")}
