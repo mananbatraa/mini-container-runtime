@@ -1,0 +1,40 @@
+// Package initproc is the code that runs as PID 1 inside a new container,
+// between clone(2) and exec(2): it builds the root filesystem (overlayfs,
+// /proc, /dev, /sys), pivots into it, sets hostname, network and user, and
+// finally execs the container's command.
+package initproc
+
+import "github.com/mananbatraa/mini-container-runtime/internal/overlay"
+
+// Config is everything init needs, sent by the parent over a pipe.
+type Config struct {
+	ID       string         `json:"id"`
+	Hostname string         `json:"hostname"`
+	Rootfs   string         `json:"rootfs"` // host path where the overlay is mounted
+	Layout   overlay.Layout `json:"layout"`
+	Args     []string       `json:"args"`
+	Env      []string       `json:"env"`
+	Cwd      string         `json:"cwd"`
+	User     string         `json:"user,omitempty"`
+	// NewNetwork is true when the container has its own network namespace
+	// (loopback is brought up); false shares the host's.
+	NewNetwork bool `json:"newNetwork"`
+	// CgroupNamespace is true when the container has a cgroup namespace;
+	// cgroup2 is then mounted read-only at /sys/fs/cgroup.
+	CgroupNamespace bool    `json:"cgroupNamespace"`
+	ReadonlyRootfs  bool    `json:"readonlyRootfs,omitempty"`
+	Mounts          []Mount `json:"mounts,omitempty"`
+}
+
+// Mount is a bind mount from the host into the container.
+type Mount struct {
+	Source   string `json:"source"`
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
+}
+
+// File descriptors passed to init by the parent (ExtraFiles start at 3).
+const (
+	ConfigFD = 3 // read end of the config pipe
+	ErrorFD  = 4 // write end of the error pipe; closed by a successful exec
+)

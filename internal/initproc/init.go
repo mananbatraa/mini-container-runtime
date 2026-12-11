@@ -1,0 +1,336 @@
+package initproc
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/mananbatraa/mini-container-runtime/internal/archive"
+	"github.com/mananbatraa/mini-container-runtime/internal/netutil"
+)
+
+// Error is what init reports to the parent when setup fails.
+type Error struct {
+	Step    string `json:"step"`
+	Message string `json:"message"`
+}
+
+func (e *Error) Error() string { return e.Step + ": " + e.Message }
+
+// Main runs inside the new namespaces. It only returns on failure: the
+// error is written to ErrorFD for the parent and init exits non-zero.
+func Main() {
+	errPipe := os.NewFile(ErrorFD, "init-error")
+	unix.CloseOnExec(ErrorFD)
+	err := run()
+	// exec failed or setup failed; report and exit.
+	var ie *Error
+	if !errors.As(err, &ie) {
+		ie = &Error{Step: "init", Message: err.Error()}
+	}
+	_ = json.NewEncoder(errPipe).Encode(ie)
+	_ = errPipe.Close()
+	os.Exit(127)
+}
+
+func step(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &Error{Step: name, Message: err.Error()}
+}
+
+func run() error {
+	cfgFile := os.NewFile(ConfigFD, "init-config")
+	b, err := io.ReadAll(cfgFile)
+	_ = cfgFile.Close()
+	if err != nil {
+		return step("read config", err)
+	}
+	var cfg Config
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return step("decode config", err)
+	}
+	if len(cfg.Args) == 0 {
+		return step("config", errors.New("no command given and the image has no default"))
+	}
+
+	// Nothing we mount may propagate back to the host.
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		return step("make mounts private", err)
+	}
+	if err := cfg.Layout.Mount(cfg.Rootfs); err != nil {
+		return step("mount rootfs", err)
+	}
+	if err := setupMounts(&cfg); err != nil {
+		return err
+	}
+	if err := pivotRoot(cfg.Rootfs); err != nil {
+		return step("pivot_root", err)
+	}
+	if err := maskPaths(); err != nil {
+		return step("mask /proc paths", err)
+	}
+	if cfg.ReadonlyRootfs {
+		if err := unix.Mount("", "/", "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+			return step("remount rootfs read-only", err)
+		}
+	}
+	if err := unix.Sethostname([]byte(cfg.Hostname)); err != nil {
+		return step("sethostname", err)
+	}
+	if cfg.NewNetwork {
+		if err := netutil.LinkUp("lo"); err != nil {
+			return step("loopback", err)
+		}
+	}
+	return execProcess(&cfg)
+}
+
+type mountSpec struct {
+	source, target, fstype string
+	flags                  uintptr
+	data                   string
+}
+
+// setupMounts mounts /proc, /dev, /sys and friends inside the new rootfs,
+// before pivoting (so host paths are still reachable for bind mounts).
+func setupMounts(cfg *Config) error {
+	root := cfg.Rootfs
+	const nodev = unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC
+	specs := []mountSpec{
+		{"proc", "/proc", "proc", nodev, ""},
+		{"tmpfs", "/dev", "tmpfs", unix.MS_NOSUID | unix.MS_STRICTATIME, "mode=755,size=65536k"},
+		{"devpts", "/dev/pts", "devpts", unix.MS_NOSUID | unix.MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620"},
+		{"shm", "/dev/shm", "tmpfs", nodev, "mode=1777,size=65536k"},
+		{"mqueue", "/dev/mqueue", "mqueue", nodev, ""},
+	}
+	// sysfs shows the network devices of the mounter's network namespace, so
+	// it is read-only, and only mounted fresh when the container has its own.
+	if cfg.NewNetwork {
+		specs = append(specs, mountSpec{"sysfs", "/sys", "sysfs", nodev | unix.MS_RDONLY, ""})
+	} else {
+		specs = append(specs, mountSpec{"/sys", "/sys", "", unix.MS_BIND | unix.MS_REC, ""})
+	}
+	if cfg.CgroupNamespace {
+		specs = append(specs, mountSpec{"cgroup", "/sys/fs/cgroup", "cgroup2", nodev | unix.MS_RDONLY, ""})
+	}
+	for _, m := range specs {
+		target, err := archive.SecureJoin(root, m.target, false)
+		if err != nil {
+			return step("mount "+m.target, err)
+		}
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			return step("mount "+m.target, err)
+		}
+		if err := unix.Mount(m.source, target, m.fstype, m.flags, m.data); err != nil {
+			if m.fstype == "mqueue" {
+				continue // optional
+			}
+			return step("mount "+m.target, err)
+		}
+		if m.source == "/sys" { // bind mounts ignore MS_RDONLY until remounted
+			_ = unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_REC, "")
+		}
+	}
+	if err := setupDev(root); err != nil {
+		return step("populate /dev", err)
+	}
+	for _, m := range cfg.Mounts {
+		if err := bindMount(root, m); err != nil {
+			return step("bind mount "+m.Target, err)
+		}
+	}
+	return nil
+}
+
+// bindMount binds a host path into the container. The target is resolved
+// inside the rootfs so an image's symlinks cannot redirect it to the host.
+func bindMount(root string, m Mount) error {
+	fi, err := os.Stat(m.Source)
+	if err != nil {
+		return err
+	}
+	target, err := archive.SecureJoin(root, m.Target, false)
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		err = os.MkdirAll(target, 0o755)
+	} else {
+		if err = os.MkdirAll(filepath.Dir(target), 0o755); err == nil {
+			var f *os.File
+			if f, err = os.OpenFile(target, os.O_CREATE|os.O_RDONLY, 0o644); err == nil {
+				_ = f.Close()
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if err := unix.Mount(m.Source, target, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+		return err
+	}
+	if m.ReadOnly {
+		return unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_REC, "")
+	}
+	return nil
+}
+
+// devices are created in the container's /dev tmpfs.
+var devices = []struct {
+	name         string
+	major, minor uint32
+}{
+	{"null", 1, 3}, {"zero", 1, 5}, {"full", 1, 7},
+	{"random", 1, 8}, {"urandom", 1, 9}, {"tty", 5, 0},
+}
+
+func setupDev(root string) error {
+	dev := filepath.Join(root, "dev")
+	old := unix.Umask(0)
+	defer unix.Umask(old)
+	for _, d := range devices {
+		p := filepath.Join(dev, d.name)
+		if err := unix.Mknod(p, unix.S_IFCHR|0o666, int(unix.Mkdev(d.major, d.minor))); err != nil {
+			return fmt.Errorf("mknod %s: %w", d.name, err)
+		}
+	}
+	links := map[string]string{
+		"fd": "/proc/self/fd", "stdin": "/proc/self/fd/0", "stdout": "/proc/self/fd/1",
+		"stderr": "/proc/self/fd/2", "ptmx": "pts/ptmx", "core": "/proc/kcore",
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(dev, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pivotRoot makes rootfs the new "/" with the pivot_root(".", ".") trick:
+// the old root is stacked on top of the new one and then lazily unmounted,
+// so no temporary directory is needed inside the image.
+func pivotRoot(rootfs string) error {
+	if err := unix.Chdir(rootfs); err != nil {
+		return err
+	}
+	if err := unix.PivotRoot(".", "."); err != nil {
+		return err
+	}
+	if err := unix.Unmount(".", unix.MNT_DETACH); err != nil {
+		return fmt.Errorf("detach old root: %w", err)
+	}
+	return unix.Chdir("/")
+}
+
+// Paths hidden from containers, as Docker's default profile does.
+var (
+	maskedPaths   = []string{"/proc/kcore", "/proc/keys", "/proc/timer_list", "/proc/sched_debug", "/proc/acpi", "/proc/scsi", "/sys/firmware"}
+	readonlyPaths = []string{"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"}
+)
+
+func maskPaths() error {
+	for _, p := range maskedPaths {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if fi.IsDir() {
+			err = unix.Mount("tmpfs", p, "tmpfs", unix.MS_RDONLY, "size=0")
+		} else {
+			err = unix.Mount("/dev/null", p, "", unix.MS_BIND, "")
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+	}
+	for _, p := range readonlyPaths {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		if err := unix.Mount(p, p, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if err := unix.Mount("", p, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_REC, ""); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+	}
+	return nil
+}
+
+// execProcess switches user, directory and environment and execs the
+// command. On success it never returns.
+func execProcess(cfg *Config) error {
+	id, err := ResolveUserInRoot(cfg.User)
+	if err != nil {
+		return step("resolve user", err)
+	}
+	env := withDefaults(cfg.Env, id.Home, cfg.Hostname)
+	os.Clearenv()
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			_ = os.Setenv(k, v)
+		}
+	}
+	cwd := cfg.Cwd
+	if cwd == "" {
+		cwd = "/"
+	}
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		return step("create working directory", err)
+	}
+	if err := unix.Chdir(cwd); err != nil {
+		return step("chdir", err)
+	}
+	path := cfg.Args[0]
+	if !strings.Contains(path, "/") {
+		if path, err = exec.LookPath(path); err != nil {
+			return step("exec", fmt.Errorf("%q: executable file not found in $PATH", cfg.Args[0]))
+		}
+	}
+	groups := id.Groups
+	if groups == nil {
+		groups = []int{}
+	}
+	if err := unix.Setgroups(groups); err != nil {
+		return step("setgroups", err)
+	}
+	if err := unix.Setresgid(id.GID, id.GID, id.GID); err != nil {
+		return step("setgid", err)
+	}
+	if err := unix.Setresuid(id.UID, id.UID, id.UID); err != nil {
+		return step("setuid", err)
+	}
+	if err := unix.Exec(path, cfg.Args, env); err != nil {
+		return step("exec", fmt.Errorf("%s: %w", cfg.Args[0], err))
+	}
+	return nil
+}
+
+// withDefaults adds PATH, HOME and HOSTNAME unless the image or user set them.
+func withDefaults(env []string, home, hostname string) []string {
+	has := map[string]bool{}
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		has[k] = true
+	}
+	out := append([]string{}, env...)
+	if !has["PATH"] {
+		out = append(out, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+	}
+	if !has["HOME"] {
+		out = append(out, "HOME="+home)
+	}
+	if !has["HOSTNAME"] {
+		out = append(out, "HOSTNAME="+hostname)
+	}
+	return out
+}
