@@ -2,6 +2,51 @@
 
 Handoff notes between build runs. Newest first.
 
+## Run 2: Dec 11 2026, 4:40 PM
+
+### Done
+- **Security profile** (`internal/security`): Docker's default capability bounding
+  set (`CapBnd 00000000a80425fb`), `--cap-add`/`--cap-drop` (names, `ALL`,
+  comma lists), `--privileged`, `--security-opt no-new-privileges[=true|false]`,
+  `--security-opt seccomp=unconfined`. Stored in the container config (`security`),
+  so exec reuses it; state from run 1 without the field reads as the default.
+- **Seccomp** compiled by hand into classic BPF (no libseccomp/cgo) for amd64 and
+  arm64: foreign audit arch -> kill, x32 -> EPERM, deny list modelled on Docker's
+  (keyrings, kexec, modules, mount API, unshare/setns, bpf, perf, clock setting...),
+  capability-gated rules lift when the container holds the capability (Docker
+  semantics), clone with namespace flags -> EPERM, clone3 -> ENOSYS.
+- Applied to **every thread** (AllThreadsSyscall + SECCOMP_FILTER_FLAG_TSYNC) before
+  the user switch; cgo builds fall back to a locked thread. First version locked the
+  thread in init, and CI caught that the extra Go template thread broke
+  `--pids-limit 5`.
+- **`mcr exec [-e] [-w] [-u] [-i] CONTAINER CMD`**: helper `mcr __exec` started into
+  the container's cgroup with CLONE_INTO_CGROUP, locks a thread, `unshare(CLONE_FS)`,
+  joins ipc/uts/net/cgroup/pid/mnt via setns (skips shared ones, e.g. `--net host`;
+  pid start time re-checked after opening the ns fds), resolves user/PATH/cwd inside,
+  applies the profile, forks the command from that thread, forwards signals and
+  returns its exit code. Not tied to the CLI's lifetime (like docker exec); dies
+  with the container. Lesson: Go's `Pdeathsig` can't be used across a pid namespace
+  (the child sees getppid() == 0 and kills itself).
+- Flag parse errors now exit 2 for every command (were 125).
+- Smoke: 18 checks locally (exec, stdin, exit code, default caps, seccomp blocks
+  mount, privileged mount, Seccomp: 2); cgroup checks still CI-only.
+- README: features, exec sequence diagram, usage, design decisions (seccomp layout,
+  all-threads confinement, exec without cgo), benchmarks (exec p50 10.4 ms;
+  seccomp + caps add ~0.7 ms to run).
+
+### Test status
+- Local (sandbox, root): all packages pass, with and without `-race`; integration
+  suite passes with the same 3 cgroup-limit skips as run 1 (plus the new
+  `TestExecRunsInTheContainersCgroup`, also cgroup-only). golangci-lint: 0 issues.
+- CI: see the latest run on main (the run for 57006a6 failed on
+  `TestPidsLimitEnforced`; fixed in 318f94d).
+
+### Next steps
+1. User namespaces (`--userns`, uid/gid maps; idmapped mounts or chown for upper).
+2. Bridge networking: `mcr0` bridge, veth pair, IPAM, NAT via nftables, `-p`.
+3. `-t` (pty) for run and exec, `--init`-style zombie reaping, `mcr stats`, `mcr prune`.
+4. Allow-list seccomp profile (Docker's default), or load a JSON profile.
+
 ## Run 1: Dec 11 2026, 10:40 AM (first build)
 
 ### Done

@@ -5,9 +5,11 @@
 `mcr` pulls OCI images straight from a registry and runs them as Linux
 containers: new PID, mount, UTS, IPC, network and cgroup namespaces, an
 overlayfs root built from the image layers, `pivot_root` into it, and cgroup v2
-limits on memory, CPU and process count. There's no Docker, containerd or runc
+limits on memory, CPU and process count. Processes are confined like
+Docker's defaults (14 capabilities, a seccomp filter), and `mcr exec` joins a
+running container. There's no Docker, containerd or runc
 underneath. Everything from the registry protocol up to `execve` is in this
-repository, in about 5,000 lines of Go (plus 2,700 lines of tests). The only
+repository, in about 6,100 lines of Go (plus 4,600 lines of tests). The only
 dependencies outside the standard library are `golang.org/x/sys` and a zstd
 decoder.
 
@@ -25,6 +27,16 @@ $ sudo mcr run -d --name web alpine:3.20 sh -c 'while true; do date; sleep 5; do
 $ sudo mcr ps
 CONTAINER ID   IMAGE         COMMAND                            CREATED       STATUS   PID     MEMORY      NAMES
 2d95b19da18d   alpine:3.20   "sh -c while true; do date; ..."   seconds ago   Up 3s    20528   312.0 KiB   web
+$ sudo mcr exec web sh -c 'ps; grep -E "CapBnd|Seccomp:" /proc/self/status'
+PID   USER     TIME  COMMAND
+    1 root      0:00 sh -c while true; do date; sleep 5; done
+    7 root      0:00 sleep 5
+    9 root      0:00 sh -c ps; grep -E "CapBnd|Seccomp:" /proc/self/status
+   10 root      0:00 ps
+CapBnd:	00000000a80425fb
+Seccomp:	2
+$ sudo mcr exec web mount -t tmpfs tmpfs /mnt
+mount: permission denied (are you root?)
 $ sudo mcr stop web && sudo mcr rm web
 ```
 
@@ -41,6 +53,8 @@ $ sudo mcr stop web && sudo mcr rm web
 | /proc, /dev, /sys | Fresh procfs, tmpfs `/dev` with the standard device nodes, private devpts, `/dev/shm`, read-only sysfs and cgroupfs. Docker's masked and read-only `/proc` paths are applied |
 | cgroups v2 | `-m`, `--cpus`, `--pids-limit` write `memory.max` (swap off), `cpu.max` and `pids.max`. The init process is born inside its cgroup via `clone3(CLONE_INTO_CGROUP)`, so it never runs unlimited. OOM kills are recorded and shown by `ps -a` |
 | Users | `-u name`, `-u uid:gid` and the image's `User` are resolved against the image's `/etc/passwd` and `/etc/group`, including supplementary groups |
+| Security | Docker's default capability bounding set (`CapBnd 00000000a80425fb`), `--cap-add`/`--cap-drop` (names or `ALL`), a seccomp-BPF filter compiled from scratch for amd64 and arm64 (no libseccomp), `--security-opt no-new-privileges`, `--security-opt seccomp=unconfined`, `--privileged` |
+| exec | `mcr exec [-e] [-w] [-u] [-i] CONTAINER CMD` joins the container's IPC, UTS, net, cgroup, PID and mount namespaces from pure Go, starts inside its cgroup (so it counts against its limits) and gets the same capabilities and filter as init |
 | Lifecycle | `run` (foreground with signal forwarding, or `-d` under a monitor process), `ps`, `stop` (SIGTERM, then SIGKILL after `-t`), `kill`, `rm [-f]`, `logs`, `inspect`, `--rm` |
 | State | JSON config and state per container, written atomically under `flock`. A pid is only treated as alive if its `/proc/<pid>/stat` start time matches, which guards against pid reuse |
 
@@ -88,6 +102,28 @@ sequenceDiagram
   P->>P: record running state (pid + start time), wait, record exit code, remove cgroup
 ```
 
+`mcr exec` doesn't create anything; it joins what init built:
+
+```mermaid
+sequenceDiagram
+  participant E as mcr exec (CLI)
+  participant H as mcr __exec (helper)
+  participant K as kernel
+  participant X as command (in the container)
+  E->>K: clone3(CLONE_INTO_CGROUP = container's cgroup) /proc/self/exe __exec
+  E->>H: exec config JSON on fd 3 (init pid + start time, args, env, user, security profile)
+  H->>H: LockOSThread
+  H->>K: open /proc/<pid>/ns/{ipc,uts,net,cgroup,pid,mnt}, skip ones already shared
+  H->>K: re-check the pid's start time (the fds belong to the right process)
+  H->>K: unshare(CLONE_FS), then setns each (mnt last)
+  H->>H: resolve user, PATH and cwd inside the container
+  H->>K: drop bounding set on all threads, seccomp TSYNC
+  H->>X: fork from the locked thread (Credential: uid/gid/groups), execve
+  H-->>E: close the error pipe: started
+  X-->>H: exit status (signals from the CLI are forwarded)
+  H-->>E: same exit status
+```
+
 If any setup step fails, init writes `{"step": ..., "message": ...}` to the
 error pipe (fd 4) instead, and the parent reports it, e.g.
 `container init: exec: "/bin/nope": executable file not found in $PATH`, with
@@ -97,7 +133,7 @@ exit code 127.
 
 | Package | Responsibility |
 | --- | --- |
-| `cmd/mcr` | Entry point. If `argv[1]` is `__init` it becomes the container's init before anything else runs |
+| `cmd/mcr` | Entry point. If `argv[1]` is `__init` it becomes the container's init (or `__exec`, the exec helper) before anything else runs |
 | `internal/cli` | Command parsing and output (`run`, `ps`, `images`, ...) |
 | `internal/reference` | Image reference parsing and Docker-style normalisation |
 | `internal/registry` | Distribution API client, plus `registrytest`, an in-memory registry and image builder for tests |
@@ -106,7 +142,8 @@ exit code 127.
 | `internal/image` | On-disk image store: pull, layer dedup, refs, removal with layer GC |
 | `internal/overlay` | overlayfs mount options and mount/unmount |
 | `internal/cgroups` | cgroup v2 limits, stats, kill and cleanup |
-| `internal/initproc` | Everything that runs inside the new namespaces before `execve` |
+| `internal/initproc` | Everything that runs inside the new namespaces before `execve`, and the `exec` helper |
+| `internal/security` | Capability sets, the seccomp-BPF deny list and its compiler, applying both to every thread |
 | `internal/container` | Container config/state store, start/wait/stop/remove, the detached-mode monitor |
 | `internal/procfs`, `internal/fsutil`, `internal/units`, `internal/netutil` | mountinfo/stat parsing, atomic JSON + flock, size parsing, `lo` up via ioctl |
 | `test/probe` | Static Go binary baked into the integration-test image; each subcommand reports one fact (pid, hostname, interfaces, ...) |
@@ -126,6 +163,9 @@ mcr [--root DIR] COMMAND [ARGS...]
       --hostname NAME      --net none|host        --entrypoint CMD
       -m 256m              --cpus 0.5             --pids-limit 100
       -v /host:/ctr[:ro]   --read-only            --pull missing|always|never
+      --cap-add CAP|ALL    --cap-drop CAP|ALL     --privileged
+      --security-opt seccomp=unconfined           --security-opt no-new-privileges
+  exec [-e KEY=VALUE] [-w DIR] [-u USER] [-i] CONTAINER COMMAND [ARG...]
   ps [-a] [-q]
   stop [-t SECONDS] CONTAINER...
   kill [-s SIGNAL] CONTAINER...
@@ -161,8 +201,8 @@ make lint                       # golangci-lint v2
 
 | Suite | Runs as | What it covers |
 | --- | --- | --- |
-| Unit (`internal/...`) | any user, `-race` | Reference parsing, auth challenges, registry client against `registrytest` (token flow, index platform selection, digest/size/diff ID mismatches, retries), hostile tar layers (`..`, absolute paths, symlink chains, hardlinks out of root), whiteouts in both modes, image store (layer sharing, concurrent pulls, tag moves, removal with layer GC), cgroup files against a fake hierarchy, user resolution, CLI flag parsing |
-| Integration (`test/integration`) | root | The real binary against an in-process registry serving an image built around `test/probe`: PID 1, hostname, mount isolation, loopback-only network, `--net host`, layers and whiteouts, overlay copy-on-write isolation, env/workdir/user/entrypoint, `--read-only`, bind mounts, `/dev` and masked `/proc` paths, init error reporting, detached lifecycle, graceful stop, SIGKILL escalation, `rm -f` cleanup, `--rm`, unique names, `rmi`, cgroup namespace, cgroup limits, pids limit enforcement, OOM kill |
+| Unit (`internal/...`) | any user, `-race` | Reference parsing, auth challenges, registry client against `registrytest` (token flow, index platform selection, digest/size/diff ID mismatches, retries), hostile tar layers (`..`, absolute paths, symlink chains, hardlinks out of root), whiteouts in both modes, image store (layer sharing, concurrent pulls, tag moves, removal with layer GC), cgroup files against a fake hierarchy, user resolution, CLI flag parsing, capability resolution (Docker's default mask), every seccomp rule through a small BPF interpreter (foreign arch killed, x32, namespace clone flags, clone3 ENOSYS, capability-gated rules), the filter enforced by the real kernel in a child process, `PATH` lookup |
+| Integration (`test/integration`) | root | The real binary against an in-process registry serving an image built around `test/probe`: PID 1, hostname, mount isolation, loopback-only network, `--net host`, layers and whiteouts, overlay copy-on-write isolation, env/workdir/user/entrypoint, `--read-only`, bind mounts, `/dev` and masked `/proc` paths, init error reporting, detached lifecycle, graceful stop, SIGKILL escalation, `rm -f` cleanup, `--rm`, unique names, `rmi`, cgroup namespace, cgroup limits, pids limit enforcement, OOM kill; capabilities/seccomp/no_new_privs read back from `/proc/self/status`, mount and unshare refused unless `SYS_ADMIN`, `--cap-drop`, `--privileged`; `exec` namespaces, env/cwd/user, exit codes, stdin, signal forwarding, dying with the container, cgroup membership and pids limit |
 | Smoke (`scripts/smoke.sh`) | root | Real `alpine` and `busybox` images from Docker Hub |
 
 CI runs the unit tests unprivileged, then **every** test as root on an
@@ -203,6 +243,35 @@ instead of skipping, and the job also fails if any test reports `SKIP`.
   session) that owns the container's pid, waits for it and records the exit
   code, the OOM flag and `--rm` cleanup. If the monitor dies, `stop`/`rm`
   still work through the cgroup (`cgroup.kill`) and record the exit.
+- **Seccomp as a hand-built BPF program.** No libseccomp (which would need
+  cgo). The filter first checks the audit arch and kills a foreign one (a
+  32-bit syscall table would bypass every rule), refuses x32 numbers, then
+  has one `jeq nr / ret EPERM` pair per denied syscall. `clone` is refused
+  only when its flags ask for a new namespace; `clone3` gets `ENOSYS`
+  (its flags are in memory BPF can't read), so libc falls back to `clone`.
+  As in Docker's profile, rules tied to a capability lift when the container
+  holds it, and the kernel's own permission check decides. It is a deny
+  list modelled on Docker's, not Docker's allow list, which is the main gap.
+- **Confine every thread, not one.** Capabilities, `no_new_privs` and
+  seccomp are per-thread, and a Go program has several threads. Locking one
+  thread and exec'ing from it works, but `LockOSThread` starts another OS
+  thread, which was enough to fail a container started with
+  `--pids-limit 5` (CI caught it). So init uses `AllThreadsSyscall` for
+  `prctl`/`capset` and `SECCOMP_FILTER_FLAG_TSYNC` for the filter.
+  `AllThreadsSyscall` doesn't exist in cgo binaries, so there `Apply` falls
+  back to locking the calling thread (the release build is `CGO_ENABLED=0`;
+  the `-race` test run covers the fallback).
+- **`exec` without cgo.** runc joins namespaces in C before the Go runtime
+  starts, because the kernel refuses `setns` into a mount namespace while
+  threads share an `fs_struct`. The helper instead locks one thread,
+  `unshare(CLONE_FS)` on it, joins every namespace from that thread and
+  forks the command from it, so the child inherits the thread's namespaces
+  and root. The helper is started straight into the container's cgroup with
+  `CLONE_INTO_CGROUP`, stays outside the container's pid namespace (the
+  container can't see or signal it), and the command's parent pid inside
+  is 0, as with `docker exec`. One trap: Go's `Pdeathsig` makes the child
+  kill itself when `getppid()` changed, and across a pid namespace it is
+  always 0, so it can't be used there.
 - **Hermetic integration tests.** The test image is built in memory around a
   static Go probe binary and served by `registrytest`, so the privileged
   suite needs no network and no distro image, and runs in about 3 seconds.
@@ -210,19 +279,25 @@ instead of skipping, and the job also fails if any test reports `SKIP`.
 ## Benchmarks
 
 Measured on the development sandbox (Linux 6.18, 2 vCPU). Median and p95 over
-30 runs of `mcr run --rm alpine:3.20 true`, image already pulled:
+30 to 50 runs, image already pulled (the run 2 rows were measured on a
+4 vCPU sandbox):
 
 | Operation | p50 | p95 |
 | --- | --- | --- |
 | `run --rm alpine true` (own network namespace) | 14.7 ms | 16.1 ms |
 | `run --rm --net host alpine true` | 14.8 ms | 16.3 ms |
+| `run --rm alpine true` with capabilities + seccomp (run 2) | 13.7 ms | 15.0 ms |
+| same, `--security-opt seccomp=unconfined` | 13.0 ms | 14.4 ms |
+| `exec CONTAINER true` (helper, 6 `setns`, filter, fork, exec) | 10.4 ms | 12.0 ms |
 | host `/bin/true`, for reference | 1.3 ms | |
 | `pull python:3.13-slim` (4 layers, 127 MiB unpacked, via mirror.gcr.io) | 4.2 s | |
 
 ## Limitations and next steps
 
-See [PROGRESS.md](PROGRESS.md). The main gaps right now are `exec` into a
-running container, user namespaces, bridge networking with port publishing,
-capability dropping and seccomp. Until those land, a process that is root
-inside an `mcr` container is real root on the host's kernel (as with
-`docker run --privileged`, minus devices), so only run trusted images.
+See [PROGRESS.md](PROGRESS.md). The main gaps are user namespaces (root in a
+container is still uid 0 on the host, with Docker's reduced capability set
+and syscall filter, the same trade-off as Docker without userns-remap),
+bridge networking with port publishing, a pty for `-t`, and an allow-list
+seccomp profile. `--pids-limit` counts threads, and a Go process (the probe,
+the exec helper) uses about five, so very small limits leave little room for
+`exec`.

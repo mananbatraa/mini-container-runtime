@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,11 +32,20 @@ func lastCap() int {
 // a tiny --pids-limit. It runs as root before the switch to the
 // container's user: the bounding set limits what root gets back at exec,
 // and the filter is installed while CAP_SYS_ADMIN still allows it without
-// no_new_privs. The binary must be built without cgo.
+// no_new_privs.
+//
+// In a cgo binary AllThreadsSyscall is unavailable; Apply then locks the
+// calling goroutine to its thread and confines only that thread, so the
+// caller must exec (or fork) from the same goroutine, as both callers do.
 func Apply(p Profile) error {
 	keep, err := p.Mask()
 	if err != nil {
 		return err
+	}
+	sys := allThreads
+	if _, _, errno := syscall.AllThreadsSyscall(unix.SYS_GETPID, 0, 0, 0); errno == unix.ENOTSUP {
+		runtime.LockOSThread() // never unlocked: the thread execs or dies
+		sys = thisThread
 	}
 	var filter []unix.SockFilter
 	if !p.SeccompUnconfined {
@@ -47,11 +57,11 @@ func Apply(p Profile) error {
 		if keep&(1<<uint(c)) != 0 {
 			continue
 		}
-		if err := allThreads(unix.SYS_PRCTL, unix.PR_CAPBSET_DROP, uintptr(c)); err != nil && !errors.Is(err, unix.EINVAL) {
+		if err := sys(unix.SYS_PRCTL, unix.PR_CAPBSET_DROP, uintptr(c)); err != nil && !errors.Is(err, unix.EINVAL) {
 			return fmt.Errorf("drop capability %d from the bounding set: %w", c, err)
 		}
 	}
-	if err := allThreads(unix.SYS_PRCTL, unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL); err != nil && !errors.Is(err, unix.EINVAL) {
+	if err := sys(unix.SYS_PRCTL, unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL); err != nil && !errors.Is(err, unix.EINVAL) {
 		return fmt.Errorf("clear ambient capabilities: %w", err)
 	}
 	// Nothing may be inherited across exec beyond what the bounding set allows.
@@ -62,11 +72,11 @@ func Apply(p Profile) error {
 	}
 	data[0].Inheritable, data[1].Inheritable = 0, 0
 	hdr.Pid = 0 // each thread sets its own
-	if err := allThreads(unix.SYS_CAPSET, uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data[0]))); err != nil {
+	if err := sys(unix.SYS_CAPSET, uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data[0]))); err != nil {
 		return fmt.Errorf("capset: %w", err)
 	}
 	if p.NoNewPrivileges {
-		if err := allThreads(unix.SYS_PRCTL, unix.PR_SET_NO_NEW_PRIVS, 1); err != nil {
+		if err := sys(unix.SYS_PRCTL, unix.PR_SET_NO_NEW_PRIVS, 1); err != nil {
 			return fmt.Errorf("set no_new_privs: %w", err)
 		}
 	}
@@ -82,6 +92,14 @@ func Apply(p Profile) error {
 // prctl requires) on every thread of the process.
 func allThreads(trap, a1, a2 uintptr) error {
 	_, _, errno := syscall.AllThreadsSyscall6(trap, a1, a2, 0, 0, 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func thisThread(trap, a1, a2 uintptr) error {
+	_, _, errno := unix.RawSyscall6(trap, a1, a2, 0, 0, 0, 0)
 	if errno != 0 {
 		return errno
 	}

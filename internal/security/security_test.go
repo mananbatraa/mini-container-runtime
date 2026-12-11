@@ -301,3 +301,41 @@ func TestFilterOnRealKernel(t *testing.T) {
 		t.Skipf("child skipped:\n%s", out)
 	}
 }
+
+// TestApplyOnRealKernel applies the whole profile in a child process and
+// reads the result back. Under -race the binary uses cgo, which exercises
+// the locked-thread fallback; without it, the all-threads path.
+func TestApplyOnRealKernel(t *testing.T) {
+	if nativeArch == nil {
+		t.Skip("no syscall table for " + runtime.GOARCH)
+	}
+	if os.Getenv("MCR_APPLY_CHILD") == "1" {
+		p := Profile{Capabilities: []string{"CAP_CHOWN", "CAP_KILL"}, NoNewPrivileges: true}
+		if err := Apply(p); err != nil {
+			t.Fatal(err)
+		}
+		// Read from the calling thread: in fallback mode only it is confined.
+		status, err := os.ReadFile("/proc/thread-self/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"CapBnd:\t0000000000000021", "CapInh:\t0000000000000000", "NoNewPrivs:\t1", "Seccomp:\t2"} {
+			if !strings.Contains(string(status), want+"\n") {
+				t.Errorf("missing %q in\n%s", want, status)
+			}
+		}
+		_, _, errno := unix.RawSyscall(unix.SYS_UNSHARE, unix.CLONE_NEWUTS, 0, 0)
+		if !errors.Is(errno, unix.EPERM) {
+			t.Errorf("unshare errno = %v", errno)
+		}
+		return
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("dropping from the bounding set needs CAP_SETPCAP (root)")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestApplyOnRealKernel$", "-test.v")
+	cmd.Env = append(os.Environ(), "MCR_APPLY_CHILD=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child failed: %v\n%s", err, out)
+	}
+}
