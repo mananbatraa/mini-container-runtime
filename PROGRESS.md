@@ -27,6 +27,9 @@ Handoff notes between build runs. Newest first.
 - **Lifecycle**: `run` (foreground with signal forwarding / `-d` under a `__shim`
   monitor in its own session, logs to file), `ps`, `stop` (TERM then KILL), `kill`,
   `rm [-f]`, `logs`, `inspect`, `--rm`, unique names, ID prefixes, pid-reuse guard.
+- Fixed after the first CI run: `--net host` containers failed with EBUSY mounting
+  their cgroup2 (recursive /sys bind brought the host's cgroupfs along); CI step had
+  no pipefail, so that failure didn't fail the job.
 - Tests: unit tests for every package; integration suite runs the real binary as root
   against an in-memory registry with a static probe image; `scripts/smoke.sh` uses
   real alpine/busybox. CI: lint, unprivileged unit tests, root integration tests with
@@ -35,7 +38,11 @@ Handoff notes between build runs. Newest first.
   benchmarks (run --rm true: p50 14.7 ms).
 
 ### Test status
-- Local (sandbox, root): 91 top-level tests (112 with subtests) pass, 0 fail, 3 skip.
+- CI (be0930d, all 4 jobs green): as root on Ubuntu 24.04 with cgroup v2, 115 test
+  results pass (92 top-level + subtests), 0 fail, 0 skip; unprivileged unit job green;
+  smoke 13/13 checks against real alpine/busybox including memory.max, cpu.max and an
+  OOM kill.
+- Local (sandbox, root): 92 top-level tests pass, 0 fail, 3 skip.
   golangci-lint v2.16: 0 issues.
 - The 3 skips are the cgroup *limit* tests (`TestCgroupLimitsApplied`,
   `TestPidsLimitEnforced`, `TestMemoryLimitOOMKill`): this sandbox runs a hybrid
