@@ -1,0 +1,456 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/mananbatraa/mini-container-runtime/internal/cgroups"
+	"github.com/mananbatraa/mini-container-runtime/internal/container"
+	"github.com/mananbatraa/mini-container-runtime/internal/image"
+	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
+	"github.com/mananbatraa/mini-container-runtime/internal/units"
+)
+
+// runOptions holds parsed `mcr run` flags.
+type runOptions struct {
+	create   container.CreateOptions
+	detach   bool
+	pull     string
+	platform string
+}
+
+func (a *app) parseRun(args []string) (*runOptions, error) {
+	fs := a.flagSet("run", "[OPTIONS] IMAGE [COMMAND [ARG...]]")
+	var (
+		o                      runOptions
+		env, volumes           stringList
+		memory, entrypoint     string
+		cpus                   float64
+		pids                   int64
+		entrypointSet, rmAfter bool
+	)
+	fs.StringVar(&o.create.Name, "name", "", "container name")
+	fs.BoolVar(&o.detach, "d", false, "run in the background and print the container ID")
+	fs.Var(&env, "e", "set an environment variable KEY=VALUE (repeatable)")
+	fs.StringVar(&o.create.Cwd, "w", "", "working directory inside the container")
+	fs.StringVar(&o.create.User, "u", "", "user[:group] to run as (name or id)")
+	fs.StringVar(&o.create.Hostname, "hostname", "", "container hostname (default: short ID)")
+	fs.StringVar(&o.create.Network, "net", container.NetworkNone, "network: none (own namespace, loopback only) or host")
+	fs.StringVar(&memory, "m", "", "memory limit, e.g. 256m")
+	fs.Float64Var(&cpus, "cpus", 0, "CPU limit, e.g. 0.5")
+	fs.Int64Var(&pids, "pids-limit", 0, "maximum number of processes")
+	fs.Var(&volumes, "v", "bind mount HOST:CONTAINER[:ro] (repeatable)")
+	fs.BoolVar(&o.create.Readonly, "read-only", false, "mount the root filesystem read-only")
+	fs.BoolVar(&rmAfter, "rm", false, "remove the container when it exits")
+	fs.StringVar(&entrypoint, "entrypoint", "", "override the image entrypoint")
+	fs.StringVar(&o.pull, "pull", "missing", "pull policy: missing, always or never")
+	fs.StringVar(&o.platform, "platform", "", "image platform os/arch[/variant]")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "entrypoint" {
+			entrypointSet = true
+		}
+	})
+	if fs.NArg() < 1 {
+		return nil, usageError{errors.New("expected an image")}
+	}
+	o.create.AutoRemove = rmAfter
+	o.create.ImageRef = fs.Arg(0)
+	o.create.Cmd = fs.Args()[1:]
+	if entrypointSet {
+		o.create.Entrypoint = []string{}
+		if entrypoint != "" {
+			o.create.Entrypoint = []string{entrypoint}
+		}
+	}
+	for _, kv := range env {
+		if !strings.Contains(kv, "=") {
+			// Docker semantics: "-e NAME" copies the variable from the caller.
+			if v := a.env.Getenv(kv); v != "" {
+				kv += "=" + v
+			} else {
+				continue
+			}
+		}
+		o.create.Env = append(o.create.Env, kv)
+	}
+	if memory != "" {
+		n, err := units.ParseBytes(memory)
+		if err != nil {
+			return nil, usageError{err}
+		}
+		o.create.Resources.MemoryMax = n
+	}
+	if cpus != 0 {
+		q, err := cgroups.CPUsToQuota(cpus)
+		if err != nil {
+			return nil, usageError{err}
+		}
+		o.create.Resources.CPUQuota = q
+	}
+	o.create.Resources.PidsMax = pids
+	for _, v := range volumes {
+		m, err := ParseVolume(v)
+		if err != nil {
+			return nil, usageError{err}
+		}
+		o.create.Mounts = append(o.create.Mounts, m)
+	}
+	switch o.pull {
+	case "missing", "always", "never":
+	default:
+		return nil, usageError{fmt.Errorf("invalid --pull %q", o.pull)}
+	}
+	return &o, nil
+}
+
+// ParseVolume parses "-v /host:/container[:ro|rw]".
+func ParseVolume(v string) (initproc.Mount, error) {
+	parts := strings.Split(v, ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return initproc.Mount{}, fmt.Errorf("invalid volume %q: want HOST:CONTAINER[:ro]", v)
+	}
+	m := initproc.Mount{Source: parts[0], Target: parts[1]}
+	if len(parts) == 3 {
+		switch parts[2] {
+		case "ro":
+			m.ReadOnly = true
+		case "rw":
+		default:
+			return initproc.Mount{}, fmt.Errorf("invalid volume mode %q in %q", parts[2], v)
+		}
+	}
+	if !strings.HasPrefix(m.Source, "/") || !strings.HasPrefix(m.Target, "/") {
+		return initproc.Mount{}, fmt.Errorf("invalid volume %q: paths must be absolute", v)
+	}
+	return m, nil
+}
+
+func (a *app) run(args []string) (int, error) {
+	o, err := a.parseRun(args)
+	if err != nil {
+		return 0, err
+	}
+	if os.Geteuid() != 0 {
+		return 0, errors.New("running containers needs root (namespaces, mounts and cgroups)")
+	}
+	rt, err := a.runtime()
+	if err != nil {
+		return 0, err
+	}
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	img, err := a.resolveImage(ctx, rt.Images, o)
+	stopSignals()
+	if err != nil {
+		return 0, err
+	}
+	o.create.Image = img
+	c, err := rt.Create(o.create)
+	if err != nil {
+		return 0, err
+	}
+
+	if o.detach {
+		self, err := os.Executable()
+		if err != nil {
+			return 0, err
+		}
+		if err := rt.StartDetached(c, self, a.shimArgs()); err != nil {
+			return 0, codeError{err, exitInitError}
+		}
+		_, _ = fmt.Fprintln(a.env.Stdout, c.ID)
+		return 0, nil
+	}
+
+	p, err := rt.Start(c, container.Stdio{In: a.env.Stdin, Out: a.env.Stdout, Err: a.env.Stderr})
+	if err != nil {
+		if c.AutoRemove {
+			_ = rt.Remove(c, true)
+		}
+		return 0, codeError{err, exitInitError}
+	}
+	// Forward termination signals to the container's init.
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2)
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case s := <-sigs:
+				_ = syscall.Kill(p.Pid(), s.(syscall.Signal))
+			case <-done:
+				return
+			}
+		}
+	}()
+	code, werr := rt.Wait(p)
+	close(done)
+	signal.Stop(sigs)
+	if c.AutoRemove {
+		if err := rt.Remove(c, true); err != nil {
+			_, _ = fmt.Fprintf(a.env.Stderr, "mcr run: remove: %v\n", err)
+		}
+	}
+	if werr != nil {
+		return 0, werr
+	}
+	return code, nil
+}
+
+func (a *app) resolveImage(ctx context.Context, store *image.Store, o *runOptions) (*image.Image, error) {
+	if o.pull != "always" {
+		img, err := store.Get(o.create.ImageRef)
+		if err == nil {
+			return img, nil
+		}
+		if !errors.Is(err, image.ErrNotFound) || o.pull == "never" {
+			return nil, err
+		}
+		_, _ = fmt.Fprintf(a.env.Stderr, "Unable to find image '%s' locally\n", o.create.ImageRef)
+	}
+	return a.doPull(ctx, o.create.ImageRef, o.platform)
+}
+
+// shimArgs passes the global options on to the detached monitor.
+func (a *app) shimArgs() []string {
+	return []string{"--root", a.root}
+}
+
+func (a *app) shim(args []string) int {
+	signal.Ignore(syscall.SIGHUP, syscall.SIGINT, syscall.SIGPIPE)
+	if len(args) == 3 && args[0] == "--root" {
+		a.root = args[1]
+		args = args[2:]
+	}
+	if len(args) != 1 {
+		_, _ = fmt.Fprintln(a.env.Stderr, "mcr: bad shim arguments")
+		return 2
+	}
+	rt, err := a.runtime()
+	if err != nil {
+		_, _ = fmt.Fprintln(os.NewFile(3, "status"), err)
+		return 1
+	}
+	return rt.RunShim(args[0])
+}
+
+func (a *app) ps(args []string) error {
+	fs := a.flagSet("ps", "[-a] [-q]")
+	all := fs.Bool("a", false, "show all containers (default: running only)")
+	quiet := fs.Bool("q", false, "only print container IDs")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rt, err := a.runtime()
+	if err != nil {
+		return err
+	}
+	list, err := rt.Containers.List()
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(a.env.Stdout, 0, 4, 3, ' ', 0)
+	if !*quiet {
+		_, _ = fmt.Fprintln(tw, "CONTAINER ID\tIMAGE\tCOMMAND\tCREATED\tSTATUS\tPID\tMEMORY\tNAMES")
+	}
+	for _, c := range list {
+		status := container.DisplayStatus(c)
+		if !*all && status != container.Running {
+			continue
+		}
+		if *quiet {
+			_, _ = fmt.Fprintln(tw, c.ShortID())
+			continue
+		}
+		pid, mem := "-", "-"
+		if status == container.Running {
+			pid = fmt.Sprint(c.State.Pid)
+			if rt.Cgroups != nil {
+				if s, err := rt.Cgroups.Load(c.ID).Stats(); err == nil && s.MemoryCurrent > 0 {
+					mem = image.HumanBytes(s.MemoryCurrent)
+				}
+			}
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			c.ShortID(), c.Image, quoteCommand(c.Args), ago(c.CreatedAt), describe(c, status), pid, mem, c.Name)
+	}
+	return tw.Flush()
+}
+
+func quoteCommand(args []string) string {
+	s := strings.Join(args, " ")
+	if len(s) > 30 {
+		s = s[:27] + "..."
+	}
+	return `"` + s + `"`
+}
+
+func describe(c *container.Container, status container.Status) string {
+	switch status {
+	case container.Running:
+		return "Up " + since(c.State.StartedAt)
+	case container.Stopped:
+		if c.State.Status == container.Running {
+			return "Exited (unknown)" // monitor died
+		}
+		s := fmt.Sprintf("Exited (%d) %s ago", c.State.ExitCode, since(c.State.FinishedAt))
+		if c.State.OOMKilled {
+			s += " (OOM killed)"
+		}
+		return s
+	default:
+		return "Created"
+	}
+}
+
+func since(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	d := time.Since(t).Round(time.Second)
+	if d < time.Second {
+		return "less than a second"
+	}
+	return d.String()
+}
+
+func (a *app) forEach(names []string, fn func(rt *container.Runtime, c *container.Container) error) error {
+	rt, err := a.runtime()
+	if err != nil {
+		return err
+	}
+	var failed []string
+	for _, name := range names {
+		c, err := rt.Containers.Find(name)
+		if err == nil {
+			err = fn(rt, c)
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(a.env.Stderr, "Error: %s: %v\n", name, err)
+			failed = append(failed, name)
+			continue
+		}
+		_, _ = fmt.Fprintln(a.env.Stdout, name)
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("failed for %s", strings.Join(failed, ", "))
+	}
+	return nil
+}
+
+func (a *app) stop(args []string) error {
+	fs := a.flagSet("stop", "[-t SECONDS] CONTAINER...")
+	timeout := fs.Int("t", 10, "seconds to wait after SIGTERM before SIGKILL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() == 0 {
+		return usageError{errors.New("expected at least one container")}
+	}
+	return a.forEach(fs.Args(), func(rt *container.Runtime, c *container.Container) error {
+		return rt.Stop(c, time.Duration(*timeout)*time.Second)
+	})
+}
+
+func (a *app) kill(args []string) error {
+	fs := a.flagSet("kill", "[-s SIGNAL] CONTAINER...")
+	sigName := fs.String("s", "KILL", "signal to send")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	sig, err := parseSignal(*sigName)
+	if err != nil {
+		return usageError{err}
+	}
+	if fs.NArg() == 0 {
+		return usageError{errors.New("expected at least one container")}
+	}
+	return a.forEach(fs.Args(), func(rt *container.Runtime, c *container.Container) error {
+		return rt.Signal(c, sig)
+	})
+}
+
+func (a *app) rm(args []string) error {
+	fs := a.flagSet("rm", "[-f] CONTAINER...")
+	force := fs.Bool("f", false, "kill the container first if it is running")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() == 0 {
+		return usageError{errors.New("expected at least one container")}
+	}
+	return a.forEach(fs.Args(), func(rt *container.Runtime, c *container.Container) error {
+		return rt.Remove(c, *force)
+	})
+}
+
+func (a *app) logs(args []string) error {
+	fs := a.flagSet("logs", "CONTAINER")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return usageError{errors.New("expected one container")}
+	}
+	rt, err := a.runtime()
+	if err != nil {
+		return err
+	}
+	c, err := rt.Containers.Find(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(rt.Containers.LogPath(c.ID))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // never detached: output went to the terminal
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	_, err = io.Copy(a.env.Stdout, f)
+	return err
+}
+
+func (a *app) inspect(args []string) error {
+	fs := a.flagSet("inspect", "CONTAINER")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return usageError{errors.New("expected one container")}
+	}
+	rt, err := a.runtime()
+	if err != nil {
+		return err
+	}
+	c, err := rt.Containers.Find(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	out := struct {
+		*container.Container
+		DisplayStatus container.Status `json:"displayStatus"`
+		Cgroup        *cgroups.Stats   `json:"cgroup,omitempty"`
+	}{Container: c, DisplayStatus: container.DisplayStatus(c)}
+	if rt.Cgroups != nil && out.DisplayStatus == container.Running {
+		if s, err := rt.Cgroups.Load(c.ID).Stats(); err == nil {
+			out.Cgroup = &s
+		}
+	}
+	enc := json.NewEncoder(a.env.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(out)
+}

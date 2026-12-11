@@ -1,0 +1,176 @@
+package cli
+
+import (
+	"bytes"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
+	"github.com/mananbatraa/mini-container-runtime/internal/oci"
+	rt "github.com/mananbatraa/mini-container-runtime/internal/registry/registrytest"
+)
+
+func runCLI(t *testing.T, env map[string]string, args ...string) (string, string, int) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	if env == nil {
+		env = map[string]string{}
+	}
+	if _, ok := env["MCR_ROOT"]; !ok {
+		env["MCR_ROOT"] = t.TempDir()
+	}
+	code := Main(args, Env{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errOut, Getenv: func(k string) string { return env[k] }})
+	return out.String(), errOut.String(), code
+}
+
+func TestUsageAndVersion(t *testing.T) {
+	if _, errOut, code := runCLI(t, nil); code != 2 || !strings.Contains(errOut, "Usage: mcr") {
+		t.Fatalf("no args: %d %q", code, errOut)
+	}
+	if out, _, code := runCLI(t, nil, "--help"); code != 0 || !strings.Contains(out, "Commands:") {
+		t.Fatalf("--help: %d", code)
+	}
+	if out, _, code := runCLI(t, nil, "version"); code != 0 || out != "mcr dev\n" {
+		t.Fatalf("version: %q", out)
+	}
+	if _, errOut, code := runCLI(t, nil, "frobnicate"); code != 2 || !strings.Contains(errOut, "unknown command") {
+		t.Fatalf("unknown: %d %q", code, errOut)
+	}
+	if _, _, code := runCLI(t, nil, "--bogus", "ps"); code != 2 {
+		t.Fatalf("unknown global flag: %d", code)
+	}
+	if _, _, code := runCLI(t, nil, "run", "-h"); code != 0 {
+		t.Fatalf("run -h: %d", code)
+	}
+}
+
+func TestPullImagesRmiAgainstTestRegistry(t *testing.T) {
+	reg := rt.New()
+	defer reg.Close()
+	reg.Push("team/app", "v1", rt.NewImage(oci.ContainerConfig{Cmd: []string{"/x"}}, rt.Layer(rt.File("x", 0o755, "x"))))
+	env := map[string]string{"MCR_ROOT": t.TempDir()}
+	ref := reg.Host() + "/team/app:v1"
+	out, errOut, code := runCLI(t, env, "pull", ref)
+	if code != 0 || !strings.HasPrefix(out, "sha256:") || !strings.Contains(errOut, "1 layers") {
+		t.Fatalf("pull: %d %q %q", code, out, errOut)
+	}
+	out, _, _ = runCLI(t, env, "images")
+	if !strings.Contains(out, reg.Host()+"/team/app") || !strings.Contains(out, "v1") || !strings.Contains(out, "linux/") {
+		t.Fatalf("images:\n%s", out)
+	}
+	if out, _, _ := runCLI(t, env, "images", "-q"); len(strings.TrimSpace(out)) != 12 {
+		t.Fatalf("images -q: %q", out)
+	}
+	if out, _, code := runCLI(t, env, "rmi", ref); code != 0 || !strings.Contains(out, "Deleted layer") {
+		t.Fatalf("rmi: %d %q", code, out)
+	}
+	if _, errOut, code := runCLI(t, env, "rmi", ref); code != exitRuntimeError || !strings.Contains(errOut, "not found") {
+		t.Fatalf("rmi again: %d %q", code, errOut)
+	}
+	if _, _, code := runCLI(t, env, "pull", "Bad:Ref:"); code != 2 {
+		t.Fatalf("bad ref should be a usage error, got %d", code)
+	}
+	if _, _, code := runCLI(t, env, "pull", "--platform", "linux", ref); code != 2 {
+		t.Fatalf("bad platform should be a usage error, got %d", code)
+	}
+}
+
+func TestPsOnEmptyStore(t *testing.T) {
+	out, _, code := runCLI(t, nil, "ps", "-a")
+	if code != 0 || !strings.HasPrefix(out, "CONTAINER ID") {
+		t.Fatalf("ps: %d %q", code, out)
+	}
+	if _, errOut, code := runCLI(t, nil, "rm", "ghost"); code != exitRuntimeError || !strings.Contains(errOut, "no such container") {
+		t.Fatalf("rm ghost: %d %q", code, errOut)
+	}
+	if _, _, code := runCLI(t, nil, "rm"); code != 2 {
+		t.Fatalf("rm without args: %d", code)
+	}
+	if _, _, code := runCLI(t, nil, "kill", "-s", "NOPE", "x"); code != 2 {
+		t.Fatalf("bad signal: %d", code)
+	}
+}
+
+func TestParseRun(t *testing.T) {
+	a := &app{env: Env{Stderr: &bytes.Buffer{}, Getenv: func(k string) string {
+		if k == "FROM_HOST" {
+			return "hostval"
+		}
+		return ""
+	}}}
+	o, err := a.parseRun([]string{
+		"--name", "web", "-d", "--rm", "-e", "A=1", "-e", "FROM_HOST", "-e", "UNSET_ONE",
+		"-m", "256m", "--cpus", "1.5", "--pids-limit", "50", "-v", "/h:/c:ro", "--net", "host",
+		"-u", "1000", "-w", "/app", "--hostname", "h1", "--read-only", "--entrypoint", "",
+		"alpine:3.20", "sh", "-c", "echo hi",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := o.create
+	if c.Name != "web" || !o.detach || !c.AutoRemove || c.ImageRef != "alpine:3.20" || c.Network != "host" ||
+		c.User != "1000" || c.Cwd != "/app" || c.Hostname != "h1" || !c.Readonly {
+		t.Fatalf("parsed: %+v", o)
+	}
+	if !reflect.DeepEqual(c.Cmd, []string{"sh", "-c", "echo hi"}) || c.Entrypoint == nil || len(c.Entrypoint) != 0 {
+		t.Fatalf("cmd/entrypoint: %q %#v", c.Cmd, c.Entrypoint)
+	}
+	if !reflect.DeepEqual(c.Env, []string{"A=1", "FROM_HOST=hostval"}) {
+		t.Fatalf("env: %v", c.Env)
+	}
+	if c.Resources.MemoryMax != 256<<20 || c.Resources.CPUQuota != 150_000 || c.Resources.PidsMax != 50 {
+		t.Fatalf("resources: %+v", c.Resources)
+	}
+	if !reflect.DeepEqual(c.Mounts, []initproc.Mount{{Source: "/h", Target: "/c", ReadOnly: true}}) {
+		t.Fatalf("mounts: %+v", c.Mounts)
+	}
+
+	o, err = a.parseRun([]string{"img"})
+	if err != nil || o.create.Entrypoint != nil || o.pull != "missing" {
+		t.Fatalf("defaults: %+v %v", o, err)
+	}
+	for _, bad := range [][]string{{}, {"-m", "lots", "img"}, {"--cpus", "-1", "img"}, {"-v", "rel:/c", "img"}, {"--pull", "sometimes", "img"}} {
+		if _, err := a.parseRun(bad); err == nil {
+			t.Errorf("parseRun(%v) succeeded", bad)
+		}
+	}
+}
+
+func TestParseVolume(t *testing.T) {
+	ok := map[string]initproc.Mount{
+		"/a:/b":    {Source: "/a", Target: "/b"},
+		"/a:/b:rw": {Source: "/a", Target: "/b"},
+		"/a:/b:ro": {Source: "/a", Target: "/b", ReadOnly: true},
+	}
+	for in, want := range ok {
+		got, err := ParseVolume(in)
+		if err != nil || got != want {
+			t.Errorf("ParseVolume(%q) = %+v, %v", in, got, err)
+		}
+	}
+	for _, bad := range []string{"/a", "/a:/b:xx", "a:/b", "/a:b", "/a:/b:ro:x"} {
+		if _, err := ParseVolume(bad); err == nil {
+			t.Errorf("ParseVolume(%q) succeeded", bad)
+		}
+	}
+}
+
+func TestParseSignalAndPlatform(t *testing.T) {
+	for in, want := range map[string]syscall.Signal{"KILL": syscall.SIGKILL, "sigterm": syscall.SIGTERM, "9": syscall.SIGKILL, "HUP": syscall.SIGHUP} {
+		if got, err := parseSignal(in); err != nil || got != want {
+			t.Errorf("parseSignal(%q) = %v, %v", in, got, err)
+		}
+	}
+	if _, err := parseSignal("FOO"); err == nil {
+		t.Fatal("bad signal accepted")
+	}
+	p, err := parsePlatform("linux/arm64/v8")
+	if err != nil || p != (oci.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}) {
+		t.Fatalf("platform: %+v %v", p, err)
+	}
+	if p, _ := parsePlatform(""); p != oci.HostPlatform() {
+		t.Fatalf("default platform: %+v", p)
+	}
+}
