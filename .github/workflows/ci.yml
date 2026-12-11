@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: go vet
+        run: go vet ./...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+
+  unit:
+    name: unit tests (unprivileged)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Unit tests with the race detector
+        # As a normal user: privileged cases skip, everything else must pass.
+        run: go test -race -count=1 ./internal/...
+
+  integration:
+    name: integration tests (root, cgroup v2)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Host facts
+        run: |
+          uname -a
+          stat -fc %T /sys/fs/cgroup
+          cat /sys/fs/cgroup/cgroup.controllers
+          cat /sys/fs/cgroup/cgroup.subtree_control
+      - name: Download modules
+        run: go mod download
+      - name: All tests as root
+        # MCR_REQUIRE_* turn "skip: needs root / cgroups" into failures, so
+        # the privileged tests can't silently stop running here.
+        run: |
+          sudo env "PATH=$PATH" "HOME=$HOME" \
+            "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" "GOTOOLCHAIN=local" \
+            MCR_REQUIRE_INTEGRATION=1 MCR_REQUIRE_CGROUPS=1 \
+            go test -race -count=1 -v ./... 2>&1 | tee test.log
+          ! grep -E '^\s*--- SKIP' test.log
+      - name: Test summary
+        if: always()
+        run: |
+          echo "passed: $(grep -cE '^\s*--- PASS' test.log || true)"
+          echo "failed: $(grep -cE '^\s*--- FAIL' test.log || true)"
+
+  smoke:
+    name: smoke test (real images)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: go build -o bin/mcr ./cmd/mcr
+      - name: Smoke test with alpine and busybox
+        run: sudo SMOKE_REQUIRE_CGROUPS=1 scripts/smoke.sh ./bin/mcr
