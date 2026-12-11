@@ -101,6 +101,14 @@ func TestNetworkNamespace(t *testing.T) {
 	if !strings.Contains(host, "lo up") || len(strings.Split(host, "\n")) < 2 {
 		t.Fatalf("--net host should show the host's interfaces, got %q", host)
 	}
+	// /sys is the host's there; the container's own cgroup2 must still mount
+	// over the host's cgroupfs (regression: EBUSY with a recursive bind).
+	if got := mustProbe(t, []string{"--net", "host"}, "ls", "/sys/fs/cgroup"); !strings.Contains(got, "cgroup.procs") {
+		t.Fatalf("/sys/fs/cgroup with --net host: %q", got)
+	}
+	if r := runProbe(t, []string{"--net", "host"}, "write", "/sys/kernel/uevent_helper", "x"); r.code == 0 {
+		t.Fatal("host /sys is writable from a --net host container")
+	}
 }
 
 func TestLayersAndWhiteouts(t *testing.T) {

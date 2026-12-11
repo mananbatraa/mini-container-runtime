@@ -117,7 +117,9 @@ func setupMounts(cfg *Config) error {
 	if cfg.NewNetwork {
 		specs = append(specs, mountSpec{"sysfs", "/sys", "sysfs", nodev | unix.MS_RDONLY, ""})
 	} else {
-		specs = append(specs, mountSpec{"/sys", "/sys", "", unix.MS_BIND | unix.MS_REC, ""})
+		// Non-recursive: the host's submounts (its cgroupfs, securityfs,
+		// debugfs...) stay hidden, and our own cgroup2 can go on top.
+		specs = append(specs, mountSpec{"/sys", "/sys", "", unix.MS_BIND, ""})
 	}
 	if cfg.CgroupNamespace {
 		specs = append(specs, mountSpec{"cgroup", "/sys/fs/cgroup", "cgroup2", nodev | unix.MS_RDONLY, ""})
@@ -137,7 +139,9 @@ func setupMounts(cfg *Config) error {
 			return step("mount "+m.target, err)
 		}
 		if m.source == "/sys" { // bind mounts ignore MS_RDONLY until remounted
-			_ = unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_REC, "")
+			if err := unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|nodev, ""); err != nil {
+				return step("remount /sys read-only", err)
+			}
 		}
 	}
 	if err := setupDev(root); err != nil {
