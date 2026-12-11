@@ -14,6 +14,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/cgroups"
 	"github.com/mananbatraa/mini-container-runtime/internal/digest"
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
+	"github.com/mananbatraa/mini-container-runtime/internal/security"
 )
 
 // Status of a container.
@@ -48,6 +49,7 @@ type Config struct {
 	Resources cgroups.Resources `json:"resources"`
 	Mounts    []initproc.Mount  `json:"mounts,omitempty"`
 	Readonly  bool              `json:"readonlyRootfs,omitempty"`
+	Security  security.Profile  `json:"security"`
 	CreatedAt time.Time         `json:"createdAt"`
 	// AutoRemove deletes the container when it exits (run --rm).
 	AutoRemove bool `json:"autoRemove,omitempty"`

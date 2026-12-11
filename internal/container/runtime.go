@@ -19,6 +19,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
 	"github.com/mananbatraa/mini-container-runtime/internal/overlay"
 	"github.com/mananbatraa/mini-container-runtime/internal/procfs"
+	"github.com/mananbatraa/mini-container-runtime/internal/security"
 )
 
 // InitArg is the hidden subcommand that makes the binary act as init.
@@ -51,6 +52,7 @@ type CreateOptions struct {
 	Mounts     []initproc.Mount
 	Readonly   bool
 	AutoRemove bool
+	Security   security.Profile
 }
 
 // Create records a new container; nothing runs yet.
@@ -59,6 +61,9 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 		return nil, errors.New("no image")
 	}
 	if err := o.Resources.Validate(); err != nil {
+		return nil, err
+	}
+	if err := o.Security.Validate(); err != nil {
 		return nil, err
 	}
 	if len(o.Resources.Controllers()) > 0 && r.Cgroups == nil {
@@ -110,7 +115,7 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 		DiffIDs: o.Image.DiffIDs, Args: args, Env: MergeEnv(o.Image.Config.Env, o.Env),
 		Cwd: cwd, User: user, Hostname: hostname, Network: network,
 		Resources: o.Resources, Mounts: o.Mounts, Readonly: o.Readonly,
-		AutoRemove: o.AutoRemove, CreatedAt: time.Now().UTC(),
+		AutoRemove: o.AutoRemove, Security: o.Security, CreatedAt: time.Now().UTC(),
 	}
 	return r.Containers.Create(cfg)
 }
@@ -248,6 +253,7 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 		CgroupNamespace: cg != nil,
 		ReadonlyRootfs:  c.Readonly,
 		Mounts:          c.Mounts,
+		Security:        c.Security,
 	}
 	encErr := json.NewEncoder(cfgW).Encode(initCfg)
 	_ = cfgW.Close()

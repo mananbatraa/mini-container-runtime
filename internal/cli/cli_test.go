@@ -174,3 +174,36 @@ func TestParseSignalAndPlatform(t *testing.T) {
 		t.Fatalf("default platform: %+v", p)
 	}
 }
+
+func TestParseSecurity(t *testing.T) {
+	p, err := ParseSecurity(nil, nil, nil, false)
+	if err != nil || len(p.Capabilities) != 14 || p.SeccompUnconfined || p.NoNewPrivileges {
+		t.Fatalf("defaults: %+v %v", p, err)
+	}
+	p, err = ParseSecurity([]string{"net_admin, sys_time"}, []string{"ALL"}, []string{"no-new-privileges", "seccomp=unconfined"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(p.Capabilities, []string{"CAP_NET_ADMIN", "CAP_SYS_TIME"}) || !p.NoNewPrivileges || !p.SeccompUnconfined {
+		t.Fatalf("parsed: %+v", p)
+	}
+	p, err = ParseSecurity(nil, []string{"SYS_ADMIN"}, []string{"no-new-privileges:false"}, true)
+	if err != nil || !p.SeccompUnconfined || p.NoNewPrivileges || len(p.Capabilities) != 40 {
+		t.Fatalf("privileged minus SYS_ADMIN: %+v %v", p, err)
+	}
+	for _, bad := range []struct{ add, opts []string }{
+		{add: []string{"FLY"}},
+		{opts: []string{"seccomp=/etc/profile.json"}},
+		{opts: []string{"apparmor=unconfined"}},
+		{opts: []string{"no-new-privileges=maybe"}},
+	} {
+		if _, err := ParseSecurity(bad.add, nil, bad.opts, false); err == nil {
+			t.Errorf("ParseSecurity(%v, %v) succeeded", bad.add, bad.opts)
+		}
+	}
+	o, err := (&app{env: Env{Stderr: &bytes.Buffer{}, Getenv: func(string) string { return "" }}}).parseRun(
+		[]string{"--cap-drop", "ALL", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges", "img"})
+	if err != nil || !reflect.DeepEqual(o.create.Security.Capabilities, []string{"CAP_CHOWN"}) || !o.create.Security.NoNewPrivileges {
+		t.Fatalf("run flags: %+v %v", o, err)
+	}
+}

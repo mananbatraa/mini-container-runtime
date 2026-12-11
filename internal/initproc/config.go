@@ -4,7 +4,10 @@
 // finally execs the container's command.
 package initproc
 
-import "github.com/mananbatraa/mini-container-runtime/internal/overlay"
+import (
+	"github.com/mananbatraa/mini-container-runtime/internal/overlay"
+	"github.com/mananbatraa/mini-container-runtime/internal/security"
+)
 
 // Config is everything init needs, sent by the parent over a pipe.
 type Config struct {
@@ -24,6 +27,8 @@ type Config struct {
 	CgroupNamespace bool    `json:"cgroupNamespace"`
 	ReadonlyRootfs  bool    `json:"readonlyRootfs,omitempty"`
 	Mounts          []Mount `json:"mounts,omitempty"`
+	// Security is applied last, just before exec.
+	Security security.Profile `json:"security"`
 }
 
 // Mount is a bind mount from the host into the container.

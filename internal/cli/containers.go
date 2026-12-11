@@ -18,6 +18,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/container"
 	"github.com/mananbatraa/mini-container-runtime/internal/image"
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
+	"github.com/mananbatraa/mini-container-runtime/internal/security"
 	"github.com/mananbatraa/mini-container-runtime/internal/units"
 )
 
@@ -38,6 +39,9 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 		cpus                   float64
 		pids                   int64
 		entrypointSet, rmAfter bool
+		capAdd, capDrop        stringList
+		securityOpts           stringList
+		privileged             bool
 	)
 	fs.StringVar(&o.create.Name, "name", "", "container name")
 	fs.BoolVar(&o.detach, "d", false, "run in the background and print the container ID")
@@ -55,6 +59,10 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 	fs.StringVar(&entrypoint, "entrypoint", "", "override the image entrypoint")
 	fs.StringVar(&o.pull, "pull", "missing", "pull policy: missing, always or never")
 	fs.StringVar(&o.platform, "platform", "", "image platform os/arch[/variant]")
+	fs.Var(&capAdd, "cap-add", "add a capability to the default set, or ALL (repeatable)")
+	fs.Var(&capDrop, "cap-drop", "drop a capability from the default set, or ALL (repeatable)")
+	fs.Var(&securityOpts, "security-opt", "seccomp=unconfined or no-new-privileges (repeatable)")
+	fs.BoolVar(&privileged, "privileged", false, "all capabilities and no seccomp filter")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -108,12 +116,69 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 		}
 		o.create.Mounts = append(o.create.Mounts, m)
 	}
+	sec, err := ParseSecurity(capAdd, capDrop, securityOpts, privileged)
+	if err != nil {
+		return nil, usageError{err}
+	}
+	o.create.Security = sec
 	switch o.pull {
 	case "missing", "always", "never":
 	default:
 		return nil, usageError{fmt.Errorf("invalid --pull %q", o.pull)}
 	}
 	return &o, nil
+}
+
+// ParseSecurity turns --cap-add/--cap-drop/--security-opt/--privileged
+// into a profile. Capability flags accept comma-separated lists.
+func ParseSecurity(capAdd, capDrop, opts []string, privileged bool) (security.Profile, error) {
+	split := func(list []string) []string {
+		var out []string
+		for _, v := range list {
+			for _, c := range strings.Split(v, ",") {
+				if c = strings.TrimSpace(c); c != "" {
+					out = append(out, c)
+				}
+			}
+		}
+		return out
+	}
+	var p security.Profile
+	add := split(capAdd)
+	if privileged {
+		add = append(add, "ALL")
+		p.SeccompUnconfined = true
+	}
+	caps, err := security.ResolveCapabilities(add, split(capDrop))
+	if err != nil {
+		return p, err
+	}
+	p.Capabilities = caps
+	for _, o := range opts {
+		k, v, hasValue := strings.Cut(o, "=")
+		if !hasValue {
+			k, v, hasValue = strings.Cut(o, ":")
+		}
+		switch k {
+		case "seccomp":
+			if v != "unconfined" {
+				return p, fmt.Errorf("--security-opt seccomp=%s: only unconfined is supported (the built-in profile is the default)", v)
+			}
+			p.SeccompUnconfined = true
+		case "no-new-privileges":
+			switch {
+			case !hasValue || v == "true":
+				p.NoNewPrivileges = true
+			case v == "false":
+				p.NoNewPrivileges = false
+			default:
+				return p, fmt.Errorf("--security-opt no-new-privileges=%s: want true or false", v)
+			}
+		default:
+			return p, fmt.Errorf("unsupported --security-opt %q", o)
+		}
+	}
+	return p, nil
 }
 
 // ParseVolume parses "-v /host:/container[:ro|rw]".

@@ -8,12 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/mananbatraa/mini-container-runtime/internal/archive"
 	"github.com/mananbatraa/mini-container-runtime/internal/netutil"
+	"github.com/mananbatraa/mini-container-runtime/internal/security"
 )
 
 // Error is what init reports to the parent when setup fails.
@@ -27,6 +29,9 @@ func (e *Error) Error() string { return e.Step + ": " + e.Message }
 // Main runs inside the new namespaces. It only returns on failure: the
 // error is written to ErrorFD for the parent and init exits non-zero.
 func Main() {
+	// Capabilities and seccomp filters are per-thread: everything from here
+	// to exec stays on this one OS thread, which is the one that execs.
+	runtime.LockOSThread()
 	errPipe := os.NewFile(ErrorFD, "init-error")
 	unix.CloseOnExec(ErrorFD)
 	err := run()
@@ -299,6 +304,11 @@ func execProcess(cfg *Config) error {
 		if path, err = exec.LookPath(path); err != nil {
 			return step("exec", fmt.Errorf("%q: executable file not found in $PATH", cfg.Args[0]))
 		}
+	}
+	// Confine before dropping root: the bounding set and the filter need
+	// CAP_SETPCAP and CAP_SYS_ADMIN, which a non-root user no longer has.
+	if err := security.Apply(cfg.Security); err != nil {
+		return step("security", err)
 	}
 	groups := id.Groups
 	if groups == nil {

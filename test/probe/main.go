@@ -4,6 +4,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -146,9 +147,55 @@ func main() {
 				fmt.Println(f[4])
 			}
 		}
+	case "status":
+		// Print fields of /proc/self/status, e.g. CapBnd or Seccomp.
+		b, err := os.ReadFile("/proc/self/status")
+		check(err)
+		for _, key := range args {
+			for _, line := range strings.Split(string(b), "\n") {
+				if k, v, ok := strings.Cut(line, ":"); ok && k == key {
+					fmt.Printf("%s=%s\n", k, strings.TrimSpace(v))
+				}
+			}
+		}
+	case "mount-tmpfs":
+		check(os.MkdirAll(arg(args, 0), 0o755))
+		report(syscall.Mount("tmpfs", arg(args, 0), "tmpfs", 0, ""))
+	case "unshare-uts":
+		report(syscall.Unshare(syscall.CLONE_NEWUTS))
+	case "chown":
+		report(os.Chown(arg(args, 0), 1234, 1234))
+	case "cgroup":
+		b, err := os.ReadFile("/proc/self/cgroup")
+		check(err)
+		fmt.Print(string(b))
+	case "ppid":
+		fmt.Println(os.Getppid())
 	default:
 		fail("unknown command " + os.Args[1])
 	}
+}
+
+// report prints "ok" or the errno's name, and always exits 0, so tests can
+// tell a refused syscall from a probe failure.
+func report(err error) {
+	if err == nil {
+		fmt.Println("ok")
+		return
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.EPERM:
+			fmt.Println("EPERM")
+		case syscall.ENOSYS:
+			fmt.Println("ENOSYS")
+		default:
+			fmt.Println("errno", int(errno))
+		}
+		return
+	}
+	fmt.Println("error", err)
 }
 
 func arg(args []string, i int) string {
