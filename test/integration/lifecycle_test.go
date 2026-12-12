@@ -128,6 +128,21 @@ func TestDetachedAutoRemove(t *testing.T) {
 	})
 }
 
+func TestStopDetachedAutoRemove(t *testing.T) {
+	requireRoot(t)
+	r := mcr(t, "run", "-d", "--rm", "--name", "stoprm", probeRef, "/bin/probe", "sleep", "60")
+	if r.code != 0 {
+		t.Fatalf("run: %+v", r)
+	}
+	t.Cleanup(func() { mcr(t, "rm", "-f", "stoprm") })
+	// The monitor removes the container as soon as it exits, possibly
+	// while stop is still waiting for the exit to be recorded.
+	if r := mcr(t, "stop", "stoprm"); r.code != 0 || strings.TrimSpace(r.stdout) != "stoprm" {
+		t.Fatalf("stop: %+v", r)
+	}
+	waitFor(t, "auto-removal", func() bool { return mcr(t, "inspect", "stoprm").code != 0 })
+}
+
 func TestImagesAndRmi(t *testing.T) {
 	requireRoot(t)
 	out := mcr(t, "images").stdout
