@@ -15,6 +15,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/digest"
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
 	"github.com/mananbatraa/mini-container-runtime/internal/security"
+	"github.com/mananbatraa/mini-container-runtime/internal/userns"
 )
 
 // Status of a container.
@@ -50,7 +51,10 @@ type Config struct {
 	Mounts    []initproc.Mount  `json:"mounts,omitempty"`
 	Readonly  bool              `json:"readonlyRootfs,omitempty"`
 	Security  security.Profile  `json:"security"`
-	CreatedAt time.Time         `json:"createdAt"`
+	// UserNS maps the container's uids and gids to unprivileged host ids;
+	// zero means the container shares the host's user namespace.
+	UserNS    userns.Config `json:"userns,omitzero"`
+	CreatedAt time.Time     `json:"createdAt"`
 	// AutoRemove deletes the container when it exits (run --rm).
 	AutoRemove bool `json:"autoRemove,omitempty"`
 }

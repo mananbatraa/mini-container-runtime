@@ -55,6 +55,7 @@ func ExecConfig(c *Container, o ExecOptions) (initproc.ExecConfig, error) {
 		Pid: c.State.Pid, PidStart: c.State.PidStart,
 		Args: o.Args, Env: MergeEnv(c.Env, o.Env), Cwd: cwd, User: user,
 		Hostname: c.Hostname, Security: c.Security,
+		UserNamespace: c.UserNS.Enabled(),
 	}, nil
 }
 

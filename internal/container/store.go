@@ -58,7 +58,12 @@ func (s *Store) lock(id string) (*fsutil.Lock, error) {
 
 // Create stores a new container in the Created state. The name must be
 // unused.
-func (s *Store) Create(cfg Config) (*Container, error) {
+func (s *Store) Create(cfg Config) (*Container, error) { return s.CreateWith(cfg, nil) }
+
+// CreateWith is Create with a hook that can complete the config while the
+// store is locked, from the containers that exist (e.g. to pick a user
+// namespace range no other container uses).
+func (s *Store) CreateWith(cfg Config, prepare func(existing []*Container, cfg *Config) error) (*Container, error) {
 	l, err := s.globalLock()
 	if err != nil {
 		return nil, err
@@ -73,7 +78,25 @@ func (s *Store) Create(cfg Config) (*Container, error) {
 			return nil, fmt.Errorf("container name %q is already in use by %s", cfg.Name, c.ShortID())
 		}
 	}
-	if err := os.Mkdir(s.Dir(cfg.ID), 0o700); err != nil {
+	if prepare != nil {
+		if err := prepare(all, &cfg); err != nil {
+			return nil, err
+		}
+	}
+	mode := os.FileMode(0o700)
+	if cfg.UserNS.Enabled() {
+		// The container's init runs as an unprivileged host uid and must
+		// reach <dir>/rootfs by path: search (not read) permission only.
+		if err := s.allowTraversal(); err != nil {
+			return nil, err
+		}
+		mode = 0o711
+	}
+	if err := os.Mkdir(s.Dir(cfg.ID), mode); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(s.Dir(cfg.ID), mode); err != nil { // umask
+		_ = os.RemoveAll(s.Dir(cfg.ID))
 		return nil, err
 	}
 	c := &Container{Config: cfg, State: State{Status: Created}}
@@ -86,6 +109,35 @@ func (s *Store) Create(cfg Config) (*Container, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// allowTraversal adds search permission for others to the containers
+// directory and the runtime's root, and checks that every directory above
+// them already has it.
+func (s *Store) allowTraversal() error {
+	for _, d := range []string{s.dir, filepath.Dir(s.dir)} {
+		fi, err := os.Stat(d)
+		if err != nil {
+			return err
+		}
+		if fi.Mode().Perm()&0o001 == 0 {
+			if err := os.Chmod(d, fi.Mode().Perm()|0o011); err != nil {
+				return err
+			}
+		}
+	}
+	for d := filepath.Dir(filepath.Dir(s.dir)); ; d = filepath.Dir(d) {
+		fi, err := os.Stat(d)
+		if err != nil {
+			return err
+		}
+		if fi.Mode().Perm()&0o001 == 0 {
+			return fmt.Errorf("user namespaces: %s (mode %04o) is not searchable by other users, so a container's remapped root cannot reach its root filesystem; run chmod o+x %s or use another MCR_ROOT", d, fi.Mode().Perm(), d)
+		}
+		if d == "/" {
+			return nil
+		}
+	}
 }
 
 // Load reads one container by full ID.

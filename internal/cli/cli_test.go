@@ -218,3 +218,48 @@ func TestExecUsageErrors(t *testing.T) {
 		t.Errorf("exec -h: %d %q", code, errOut)
 	}
 }
+
+func TestParseUserNS(t *testing.T) {
+	c, auto, err := ParseUserNS("auto", nil, nil)
+	if err != nil || !auto || c.Enabled() {
+		t.Fatalf("auto: %+v %v %v", c, auto, err)
+	}
+	c, auto, err = ParseUserNS("", []string{"0:100000:65536"}, nil)
+	if err != nil || auto || len(c.GIDs) != 1 || c.GIDs[0] != c.UIDs[0] {
+		t.Fatalf("gidmap defaults to uidmap: %+v %v", c, err)
+	}
+	c, _, err = ParseUserNS("", []string{"0:100000:1", "1:200000:999"}, []string{"0:5:1000"})
+	if err != nil || len(c.UIDs) != 2 || c.GIDs[0].HostID != 5 {
+		t.Fatalf("explicit: %+v %v", c, err)
+	}
+	if c, auto, err = ParseUserNS("host", nil, nil); err != nil || auto || c.Enabled() {
+		t.Fatalf("host: %+v %v", c, err)
+	}
+	bad := []struct {
+		mode       string
+		uids, gids []string
+	}{
+		{"auto", []string{"0:1:1"}, nil},
+		{"host", []string{"0:1:1"}, nil},
+		{"private", nil, nil},
+		{"", nil, []string{"0:1:1"}},
+		{"", []string{"0:1"}, nil},
+		{"", []string{"5:1:1"}, nil},
+	}
+	for _, b := range bad {
+		if _, _, err := ParseUserNS(b.mode, b.uids, b.gids); err == nil {
+			t.Errorf("ParseUserNS(%q, %v, %v) succeeded", b.mode, b.uids, b.gids)
+		}
+	}
+	a := &app{env: Env{Stderr: &bytes.Buffer{}, Getenv: func(string) string { return "" }}}
+	o, err := a.parseRun([]string{"--uidmap", "0:100000:65536", "--gidmap", "0:200000:65536", "img"})
+	if err != nil || o.create.UserNS.GIDs[0].HostID != 200000 || o.create.UserNSAuto {
+		t.Fatalf("parseRun: %+v %v", o, err)
+	}
+	if o, err = a.parseRun([]string{"--userns", "auto", "img"}); err != nil || !o.create.UserNSAuto {
+		t.Fatalf("parseRun auto: %+v %v", o, err)
+	}
+	if _, err := a.parseRun([]string{"--userns", "nope", "img"}); err == nil {
+		t.Error("bad --userns accepted")
+	}
+}

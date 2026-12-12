@@ -29,6 +29,13 @@ type Config struct {
 	Mounts          []Mount `json:"mounts,omitempty"`
 	// Security is applied last, just before exec.
 	Security security.Profile `json:"security"`
+	// UserNamespace is true when init runs in its own user namespace as a
+	// remapped root: it may not create device nodes, and mounts it copied
+	// from the host keep their flags locked.
+	UserNamespace bool `json:"userNamespace,omitempty"`
+	// RootfsMounted is true when the host already mounted the overlay at
+	// Rootfs (it does for user namespaces, with idmapped layers).
+	RootfsMounted bool `json:"rootfsMounted,omitempty"`
 }
 
 // Mount is a bind mount from the host into the container.

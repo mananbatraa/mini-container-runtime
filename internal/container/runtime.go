@@ -20,6 +20,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/overlay"
 	"github.com/mananbatraa/mini-container-runtime/internal/procfs"
 	"github.com/mananbatraa/mini-container-runtime/internal/security"
+	"github.com/mananbatraa/mini-container-runtime/internal/userns"
 )
 
 // InitArg is the hidden subcommand that makes the binary act as init.
@@ -53,6 +54,10 @@ type CreateOptions struct {
 	Readonly   bool
 	AutoRemove bool
 	Security   security.Profile
+	// UserNS gives the container its own user namespace with these
+	// mappings; with UserNSAuto a free 65536-id block is picked instead.
+	UserNS     userns.Config
+	UserNSAuto bool
 }
 
 // Create records a new container; nothing runs yet.
@@ -75,6 +80,18 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 	}
 	if network != NetworkNone && network != NetworkHost {
 		return nil, fmt.Errorf("unknown network mode %q (want none or host)", network)
+	}
+	if o.UserNSAuto && o.UserNS.Enabled() {
+		return nil, errors.New("--userns auto and explicit id mappings are mutually exclusive")
+	}
+	if err := o.UserNS.Validate(); err != nil {
+		return nil, fmt.Errorf("user namespace: %w", err)
+	}
+	if (o.UserNSAuto || o.UserNS.Enabled()) && network == NetworkHost {
+		// The host's network namespace belongs to the host's user
+		// namespace: a remapped root could not configure it anyway, and
+		// sysfs for it can't be mounted from inside.
+		return nil, errors.New("--net host needs --userns host")
 	}
 	for _, m := range o.Mounts {
 		if !strings.HasPrefix(m.Source, "/") || !strings.HasPrefix(m.Target, "/") {
@@ -115,9 +132,24 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 		DiffIDs: o.Image.DiffIDs, Args: args, Env: MergeEnv(o.Image.Config.Env, o.Env),
 		Cwd: cwd, User: user, Hostname: hostname, Network: network,
 		Resources: o.Resources, Mounts: o.Mounts, Readonly: o.Readonly,
-		AutoRemove: o.AutoRemove, Security: o.Security, CreatedAt: time.Now().UTC(),
+		AutoRemove: o.AutoRemove, Security: o.Security, UserNS: o.UserNS,
+		CreatedAt: time.Now().UTC(),
 	}
-	return r.Containers.Create(cfg)
+	if !o.UserNSAuto {
+		return r.Containers.Create(cfg)
+	}
+	return r.Containers.CreateWith(cfg, func(existing []*Container, cfg *Config) error {
+		used := make([]userns.Config, 0, len(existing))
+		for _, c := range existing {
+			used = append(used, c.UserNS)
+		}
+		m, err := userns.Auto(userns.AutoBase, userns.AutoSize, used)
+		if err != nil {
+			return err
+		}
+		cfg.UserNS = m
+		return nil
+	})
 }
 
 // MergeArgs combines image and user entrypoint/cmd the way Docker does:
@@ -175,6 +207,9 @@ func (p *Process) Pid() int { return p.cmd.Process.Pid }
 // cloneFlags returns the namespaces a container gets.
 func cloneFlags(c *Container, withCgroupNS bool) uintptr {
 	flags := uintptr(unix.CLONE_NEWPID | unix.CLONE_NEWNS | unix.CLONE_NEWUTS | unix.CLONE_NEWIPC)
+	if c.UserNS.Enabled() {
+		flags |= unix.CLONE_NEWUSER
+	}
 	if c.Network == NetworkNone {
 		flags |= unix.CLONE_NEWNET
 	}
@@ -202,6 +237,15 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 	if initPath == "" {
 		initPath = "/proc/self/exe"
 	}
+	rootfs := r.Containers.RootfsPath(c.ID)
+	if c.UserNS.Enabled() {
+		if err := r.mountShiftedRootfs(c); err != nil {
+			return nil, r.failStart(c, cg, fmt.Errorf("root filesystem: %w", err))
+		}
+		// init's mount namespace is a copy of ours taken at clone; once it
+		// is running the host's copy is not needed.
+		defer func() { _ = overlay.Unmount(rootfs) }()
+	}
 	cfgR, cfgW, err := os.Pipe()
 	if err != nil {
 		return nil, r.failStart(c, cg, err)
@@ -219,6 +263,9 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 	cmd.Env = []string{}
 	cmd.ExtraFiles = []*os.File{cfgR, errW} // fds 3 and 4
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: cloneFlags(c, cg != nil)}
+	if c.UserNS.Enabled() {
+		setUserNS(cmd.SysProcAttr, c.UserNS)
+	}
 	if cg != nil {
 		fd, err := cg.OpenFD()
 		if err != nil {
@@ -242,7 +289,7 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 
 	initCfg := initproc.Config{
 		ID: c.ID, Hostname: c.Hostname,
-		Rootfs: r.Containers.RootfsPath(c.ID),
+		Rootfs: rootfs,
 		Layout: overlay.Layout{
 			Lower: r.Images.LayerDirs(&image.Image{DiffIDs: c.DiffIDs}),
 			Upper: r.Containers.UpperPath(c.ID),
@@ -254,6 +301,8 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 		ReadonlyRootfs:  c.Readonly,
 		Mounts:          c.Mounts,
 		Security:        c.Security,
+		UserNamespace:   c.UserNS.Enabled(),
+		RootfsMounted:   c.UserNS.Enabled(),
 	}
 	encErr := json.NewEncoder(cfgW).Encode(initCfg)
 	_ = cfgW.Close()

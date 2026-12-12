@@ -20,6 +20,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
 	"github.com/mananbatraa/mini-container-runtime/internal/security"
 	"github.com/mananbatraa/mini-container-runtime/internal/units"
+	"github.com/mananbatraa/mini-container-runtime/internal/userns"
 )
 
 // runOptions holds parsed `mcr run` flags.
@@ -42,6 +43,8 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 		capAdd, capDrop        stringList
 		securityOpts           stringList
 		privileged             bool
+		usernsMode             string
+		uidMaps, gidMaps       stringList
 	)
 	fs.StringVar(&o.create.Name, "name", "", "container name")
 	fs.BoolVar(&o.detach, "d", false, "run in the background and print the container ID")
@@ -63,6 +66,9 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 	fs.Var(&capDrop, "cap-drop", "drop a capability from the default set, or ALL (repeatable)")
 	fs.Var(&securityOpts, "security-opt", "seccomp=unconfined or no-new-privileges (repeatable)")
 	fs.BoolVar(&privileged, "privileged", false, "all capabilities and no seccomp filter")
+	fs.StringVar(&usernsMode, "userns", "", "user namespace: host (default) or auto (a free block of 65536 host ids)")
+	fs.Var(&uidMaps, "uidmap", "map container uids to host uids, CONTAINER:HOST:SIZE (repeatable)")
+	fs.Var(&gidMaps, "gidmap", "map container gids to host gids, CONTAINER:HOST:SIZE (repeatable; default: as --uidmap)")
 	if err := fs.Parse(args); err != nil {
 		return nil, parseError(err)
 	}
@@ -111,6 +117,9 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 		return nil, usageError{err}
 	}
 	o.create.Security = sec
+	if o.create.UserNS, o.create.UserNSAuto, err = ParseUserNS(usernsMode, uidMaps, gidMaps); err != nil {
+		return nil, usageError{err}
+	}
 	switch o.pull {
 	case "missing", "always", "never":
 	default:
@@ -169,6 +178,53 @@ func ParseSecurity(capAdd, capDrop, opts []string, privileged bool) (security.Pr
 		}
 	}
 	return p, nil
+}
+
+// ParseUserNS turns --userns/--uidmap/--gidmap into mappings, or auto.
+// --gidmap defaults to the uid mappings, as in Podman.
+func ParseUserNS(mode string, uidMaps, gidMaps []string) (userns.Config, bool, error) {
+	var c userns.Config
+	parse := func(list []string) ([]userns.IDMap, error) {
+		var out []userns.IDMap
+		for _, v := range list {
+			m, err := userns.ParseIDMap(v)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, m)
+		}
+		return out, nil
+	}
+	var err error
+	if c.UIDs, err = parse(uidMaps); err != nil {
+		return c, false, err
+	}
+	if c.GIDs, err = parse(gidMaps); err != nil {
+		return c, false, err
+	}
+	if len(c.UIDs) == 0 && len(c.GIDs) > 0 {
+		return c, false, errors.New("--gidmap needs --uidmap")
+	}
+	if len(c.UIDs) > 0 && len(c.GIDs) == 0 {
+		c.GIDs = append([]userns.IDMap{}, c.UIDs...)
+	}
+	switch mode {
+	case "", "host":
+		if mode == "host" && c.Enabled() {
+			return c, false, errors.New("--userns host and --uidmap are mutually exclusive")
+		}
+	case "auto":
+		if c.Enabled() {
+			return c, false, errors.New("--userns auto and --uidmap are mutually exclusive")
+		}
+		return c, true, nil
+	default:
+		return c, false, fmt.Errorf("invalid --userns %q: want host or auto", mode)
+	}
+	if err := c.Validate(); err != nil {
+		return c, false, err
+	}
+	return c, false, nil
 }
 
 // ParseVolume parses "-v /host:/container[:ro|rw]".

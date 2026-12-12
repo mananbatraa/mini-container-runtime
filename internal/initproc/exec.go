@@ -31,14 +31,28 @@ type ExecConfig struct {
 	User     string           `json:"user,omitempty"`
 	Hostname string           `json:"hostname"`
 	Security security.Profile `json:"security"`
+	// UserNamespace is true when the container has its own user namespace,
+	// which a multithreaded process cannot join (see joinWithFork).
+	UserNamespace bool `json:"userNamespace,omitempty"`
+	// Joined is set for the second helper that joinWithFork starts already
+	// inside every namespace.
+	Joined bool `json:"joined,omitempty"`
+	// PidNSFD is the container's pid namespace, open in the second helper.
+	// The first one can't make it join: a process whose children go to
+	// another pid namespace may not create threads, and the Go runtime
+	// starting up needs to. The second helper joins on its locked thread
+	// and forks the command from it, as the plain path does.
+	PidNSFD int `json:"pidNSFD,omitempty"`
 }
 
 // Namespaces are joined in this order. The mount namespace comes last:
 // after it, /proc/<pid> paths on the host are no longer reachable.
-var execNamespaces = []struct {
+type nsType struct {
 	name string
 	flag int
-}{
+}
+
+var execNamespaces = []nsType{
 	{"ipc", unix.CLONE_NEWIPC},
 	{"uts", unix.CLONE_NEWUTS},
 	{"net", unix.CLONE_NEWNET},
@@ -62,7 +76,7 @@ func ExecMain() {
 	runtime.LockOSThread() // never unlocked: the thread dies with the helper
 	errPipe := os.NewFile(ErrorFD, "exec-error")
 	unix.CloseOnExec(ErrorFD)
-	cmd, err := startExec()
+	proc, err := startExec()
 	if err != nil {
 		var ie *Error
 		if !errors.As(err, &ie) {
@@ -79,27 +93,23 @@ func ExecMain() {
 		syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH)
 	go func() {
 		for s := range sigs {
-			_ = cmd.Process.Signal(s)
+			_ = proc.Signal(s)
 		}
 	}()
-	err = cmd.Wait()
+	st, err := proc.Wait()
 	signal.Stop(sigs)
 	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			ws := ee.Sys().(syscall.WaitStatus)
-			if ws.Signaled() {
-				os.Exit(128 + int(ws.Signal()))
-			}
-			os.Exit(ws.ExitStatus())
-		}
 		_, _ = fmt.Fprintln(os.Stderr, "mcr exec:", err)
 		os.Exit(125)
 	}
-	os.Exit(0)
+	ws := st.Sys().(syscall.WaitStatus)
+	if ws.Signaled() {
+		os.Exit(128 + int(ws.Signal()))
+	}
+	os.Exit(ws.ExitStatus())
 }
 
-func startExec() (*exec.Cmd, error) {
+func startExec() (*os.Process, error) {
 	cfgFile := os.NewFile(ConfigFD, "exec-config")
 	b, err := io.ReadAll(cfgFile)
 	_ = cfgFile.Close()
@@ -113,8 +123,21 @@ func startExec() (*exec.Cmd, error) {
 	if len(cfg.Args) == 0 {
 		return nil, step("config", errors.New("no command"))
 	}
-	if err := joinNamespaces(cfg.Pid, cfg.PidStart); err != nil {
-		return nil, err
+	switch {
+	case cfg.Joined:
+		if cfg.PidNSFD > 0 {
+			err := unix.Setns(cfg.PidNSFD, unix.CLONE_NEWPID)
+			_ = unix.Close(cfg.PidNSFD)
+			if err != nil {
+				return nil, step("join namespace pid", err)
+			}
+		}
+	case cfg.UserNamespace:
+		return joinWithFork(&cfg)
+	default:
+		if err := joinNamespaces(cfg.Pid, cfg.PidStart); err != nil {
+			return nil, err
+		}
 	}
 
 	// From here on paths resolve inside the container.
@@ -155,7 +178,7 @@ func startExec() (*exec.Cmd, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, step("exec", fmt.Errorf("%s: %w", cfg.Args[0], unwrapPathError(err)))
 	}
-	return cmd, nil
+	return cmd.Process, nil
 }
 
 func unwrapPathError(err error) error {
@@ -166,41 +189,25 @@ func unwrapPathError(err error) error {
 	return err
 }
 
+type nsFD struct {
+	name string
+	flag int
+	fd   int
+}
+
+func closeNamespaces(fds []nsFD) {
+	for _, n := range fds {
+		_ = unix.Close(n.fd)
+	}
+}
+
 // joinNamespaces moves the calling thread into the namespaces of pid.
 func joinNamespaces(pid int, pidStart uint64) error {
-	type nsFD struct {
-		name string
-		flag int
-		fd   int
+	fds, err := openNamespaces(pid, pidStart, execNamespaces)
+	if err != nil {
+		return err
 	}
-	var fds []nsFD
-	defer func() {
-		for _, n := range fds {
-			_ = unix.Close(n.fd)
-		}
-	}()
-	for _, ns := range execNamespaces {
-		target := fmt.Sprintf("/proc/%d/ns/%s", pid, ns.name)
-		same, err := sameNamespace(target, "/proc/thread-self/ns/"+ns.name)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) && ns.name == "cgroup" {
-				continue // kernel without cgroup namespaces
-			}
-			return step("open namespace "+ns.name, err)
-		}
-		if same {
-			continue // e.g. --net host shares ours
-		}
-		fd, err := unix.Open(target, unix.O_RDONLY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return step("open namespace "+ns.name, err)
-		}
-		fds = append(fds, nsFD{ns.name, ns.flag, fd})
-	}
-	// The fds are open; if init is still the same process now, they are its.
-	if start, err := procfs.StartTime(pid); err != nil || start != pidStart {
-		return step("join container", errors.New("the container is no longer running"))
-	}
+	defer closeNamespaces(fds)
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
 		return step("unshare fs", err)
 	}
@@ -210,6 +217,38 @@ func joinNamespaces(pid int, pidStart uint64) error {
 		}
 	}
 	return nil
+}
+
+// openNamespaces opens the namespaces of pid that differ from ours.
+func openNamespaces(pid int, pidStart uint64, which []nsType) (fds []nsFD, err error) {
+	defer func() {
+		if err != nil {
+			closeNamespaces(fds)
+		}
+	}()
+	for _, ns := range which {
+		target := fmt.Sprintf("/proc/%d/ns/%s", pid, ns.name)
+		same, err := sameNamespace(target, "/proc/thread-self/ns/"+ns.name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && ns.name == "cgroup" {
+				continue // kernel without cgroup namespaces
+			}
+			return fds, step("open namespace "+ns.name, err)
+		}
+		if same {
+			continue // e.g. --net host shares ours
+		}
+		fd, err := unix.Open(target, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return fds, step("open namespace "+ns.name, err)
+		}
+		fds = append(fds, nsFD{ns.name, ns.flag, fd})
+	}
+	// The fds are open; if init is still the same process now, they are its.
+	if start, err := procfs.StartTime(pid); err != nil || start != pidStart {
+		return fds, step("join container", errors.New("the container is no longer running"))
+	}
+	return fds, nil
 }
 
 func sameNamespace(a, b string) (bool, error) {

@@ -67,7 +67,14 @@ func run() error {
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 		return step("make mounts private", err)
 	}
-	if err := cfg.Layout.Mount(cfg.Rootfs); err != nil {
+	if cfg.RootfsMounted {
+		// The host's mount came along with the namespace copy, and in a user
+		// namespace such a mount is locked: pivot_root refuses to make it the
+		// root (EINVAL). A bind of it onto itself is a mount of our own.
+		if err := unix.Mount(cfg.Rootfs, cfg.Rootfs, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			return step("bind rootfs", err)
+		}
+	} else if err := cfg.Layout.Mount(cfg.Rootfs); err != nil {
 		return step("mount rootfs", err)
 	}
 	if err := setupMounts(&cfg); err != nil {
@@ -80,7 +87,7 @@ func run() error {
 		return step("mask /proc paths", err)
 	}
 	if cfg.ReadonlyRootfs {
-		if err := unix.Mount("", "/", "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		if err := remountReadonly("/", 0); err != nil {
 			return step("remount rootfs read-only", err)
 		}
 	}
@@ -140,12 +147,12 @@ func setupMounts(cfg *Config) error {
 			return step("mount "+m.target, err)
 		}
 		if m.source == "/sys" { // bind mounts ignore MS_RDONLY until remounted
-			if err := unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|nodev, ""); err != nil {
+			if err := remountReadonly(target, nodev); err != nil {
 				return step("remount /sys read-only", err)
 			}
 		}
 	}
-	if err := setupDev(root); err != nil {
+	if err := setupDev(root, cfg.UserNamespace); err != nil {
 		return step("populate /dev", err)
 	}
 	for _, m := range cfg.Mounts {
@@ -184,9 +191,23 @@ func bindMount(root string, m Mount) error {
 		return err
 	}
 	if m.ReadOnly {
-		return unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_REC, "")
+		return remountReadonly(target, 0)
 	}
 	return nil
+}
+
+// remountReadonly makes the bind mount at target read-only, keeping its
+// other flags and adding extra. In a user namespace, flags of mounts that came from the
+// host (nosuid, nodev, noexec, atime) are locked, and a remount that
+// would clear one fails with EPERM, so they are read back and repeated.
+func remountReadonly(target string, extra uintptr) error {
+	var st unix.Statfs_t
+	if err := unix.Statfs(target, &st); err != nil {
+		return err
+	}
+	keep := uintptr(st.Flags) & (unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC |
+		unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME)
+	return unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|keep|extra, "")
 }
 
 // devices are created in the container's /dev tmpfs.
@@ -198,12 +219,20 @@ var devices = []struct {
 	{"random", 1, 8}, {"urandom", 1, 9}, {"tty", 5, 0},
 }
 
-func setupDev(root string) error {
+func setupDev(root string, inUserNS bool) error {
 	dev := filepath.Join(root, "dev")
 	old := unix.Umask(0)
 	defer unix.Umask(old)
 	for _, d := range devices {
 		p := filepath.Join(dev, d.name)
+		if inUserNS {
+			// mknod needs CAP_MKNOD in the host's user namespace; bind the
+			// host's node instead, as runc does for rootless containers.
+			if err := bindDevice("/dev/"+d.name, p); err != nil {
+				return fmt.Errorf("bind %s: %w", d.name, err)
+			}
+			continue
+		}
 		if err := unix.Mknod(p, unix.S_IFCHR|0o666, int(unix.Mkdev(d.major, d.minor))); err != nil {
 			return fmt.Errorf("mknod %s: %w", d.name, err)
 		}
@@ -218,6 +247,15 @@ func setupDev(root string) error {
 		}
 	}
 	return nil
+}
+
+func bindDevice(host, target string) error {
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_RDONLY, 0o666)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	return unix.Mount(host, target, "", unix.MS_BIND, "")
 }
 
 // pivotRoot makes rootfs the new "/" with the pivot_root(".", ".") trick:
@@ -264,7 +302,7 @@ func maskPaths() error {
 		if err := unix.Mount(p, p, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 			return fmt.Errorf("%s: %w", p, err)
 		}
-		if err := unix.Mount("", p, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_REC, ""); err != nil {
+		if err := remountReadonly(p, 0); err != nil {
 			return fmt.Errorf("%s: %w", p, err)
 		}
 	}
