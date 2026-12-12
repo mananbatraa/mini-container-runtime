@@ -51,6 +51,18 @@ jobs:
           cat /sys/fs/cgroup/cgroup.subtree_control
       - name: Download modules
         run: go mod download
+      - name: nftables, and let bridge traffic through Docker's firewall
+        # Docker on the runner sets the iptables FORWARD policy to DROP,
+        # which would drop what our bridges forward (a drop in any table
+        # is final). Same fix as Docker's own docs: accept it explicitly.
+        run: |
+          command -v nft || (sudo apt-get update -q && sudo apt-get install -y -q nftables)
+          nft --version
+          sudo iptables -S FORWARD | head -3
+          for br in mcr0 mcrt0; do
+            sudo iptables -I FORWARD -i "$br" -j ACCEPT
+            sudo iptables -I FORWARD -o "$br" -j ACCEPT
+          done
       - name: All tests as root
         # MCR_REQUIRE_* turn "skip: needs root / cgroups" into failures, so
         # the privileged tests can't silently stop running here. An explicit
@@ -78,5 +90,17 @@ jobs:
           go-version-file: go.mod
       - name: Build
         run: go build -o bin/mcr ./cmd/mcr
+      - name: nftables, and let bridge traffic through Docker's firewall
+        # Docker on the runner sets the iptables FORWARD policy to DROP,
+        # which would drop what our bridges forward (a drop in any table
+        # is final). Same fix as Docker's own docs: accept it explicitly.
+        run: |
+          command -v nft || (sudo apt-get update -q && sudo apt-get install -y -q nftables)
+          nft --version
+          sudo iptables -S FORWARD | head -3
+          for br in mcr0 mcrt0; do
+            sudo iptables -I FORWARD -i "$br" -j ACCEPT
+            sudo iptables -I FORWARD -o "$br" -j ACCEPT
+          done
       - name: Smoke test with alpine and busybox
-        run: sudo SMOKE_REQUIRE_CGROUPS=1 scripts/smoke.sh ./bin/mcr
+        run: sudo SMOKE_REQUIRE_CGROUPS=1 SMOKE_REQUIRE_EGRESS=1 scripts/smoke.sh ./bin/mcr

@@ -24,6 +24,7 @@ check() {
 
 cleanup() {
   for id in $("$MCR" ps -a -q 2>/dev/null); do "$MCR" rm -f "$id" >/dev/null 2>&1 || true; done
+  "$MCR" network prune >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -67,4 +68,30 @@ check "exec stdin"                "from-stdin"      bash -c "echo from-stdin | \
 check "default caps"              "a80425fb"        "$MCR" exec smoke-bg grep CapBnd /proc/self/status
 check "seccomp blocks mount"      "denied"          "$MCR" exec smoke-bg mount -t tmpfs tmpfs /mnt
 check "rm -f"                     "smoke-bg"        "$MCR" rm -f smoke-bg
+# Bridge networking (default bridge mcr0, 10.88.0.0/16).
+check "bridge eth0"               "inet 10.88."     "$MCR" run --rm --net bridge busybox:1.37 ip -o -4 addr show eth0
+check "bridge default route"      "default via 10.88.0.1" "$MCR" run --rm --net bridge busybox:1.37 ip route
+check "bridge hosts file"         "smoke-net"       "$MCR" run --rm --net bridge --hostname smoke-net busybox:1.37 cat /etc/hosts
+"$MCR" run -d --name smoke-web --net bridge -p 18080:80 -p 127.0.0.1:18081:80 busybox:1.37 \
+  sh -c 'mkdir /www && echo hello-from-web > /www/index.html && httpd -f -p 80 -h /www' >/dev/null
+sleep 1
+web_ip=$("$MCR" inspect smoke-web | sed -n 's/.*"ip": "\(10\.88\.[0-9.]*\)".*/\1/p' | head -1)
+check "ps shows ports"            "0.0.0.0:18080->80/tcp" "$MCR" ps
+check "published port (loopback)" "hello-from-web"  curl -s -m 5 http://127.0.0.1:18080/
+check "published port (host ip)"  "hello-from-web"  curl -s -m 5 http://10.88.0.1:18080/
+check "port bound to 127.0.0.1"   "hello-from-web"  curl -s -m 5 http://127.0.0.1:18081/
+check "container to container"    "hello-from-web"  "$MCR" run --rm --net bridge busybox:1.37 wget -qO- -T 5 "http://$web_ip/"
+check "port conflict refused"     "already published" "$MCR" run --rm --net bridge -p 18080:80 busybox:1.37 true
+check "userns + bridge"           "hello-from-web"  "$MCR" run --rm --userns auto --net bridge alpine:3.20 wget -qO- -T 5 "http://10.88.0.1:18080/"
+check "network ls lease"          "$web_ip"         "$MCR" network ls
+"$MCR" rm -f smoke-web >/dev/null
+check "port freed after rm"       "code=7"          bash -c "curl -s -m 3 http://127.0.0.1:18080/; echo code=\$?"
+if "$MCR" run --rm --net bridge alpine:3.20 wget -q -T 10 -O /dev/null http://example.com/ >/dev/null 2>&1; then
+  check "egress via NAT + DNS"    "egress-ok"       "$MCR" run --rm --net bridge alpine:3.20 sh -c 'wget -q -T 10 -O /dev/null http://example.com/ && echo egress-ok'
+elif [[ "${SMOKE_REQUIRE_EGRESS:-0}" == 1 ]]; then
+  echo "FAIL egress from a bridge container"; "$MCR" run --rm --net bridge alpine:3.20 wget -T 10 -O /dev/null http://example.com/; exit 1
+else
+  echo "skip egress check: no direct internet access here"
+fi
+check "network prune"             "removed bridge mcr0" "$MCR" network prune
 echo "smoke: $pass checks passed"
