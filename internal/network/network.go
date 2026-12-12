@@ -106,8 +106,11 @@ func (m *Manager) Attach(req AttachRequest) (_ *Attachment, err error) {
 	if err != nil {
 		return nil, err
 	}
-	ip, err := Allocate(m.Config, leases)
+	ip, err := Allocate(m.Config, leases, readLast(m.Config))
 	if err != nil {
+		return nil, err
+	}
+	if err := writeLast(m.Config, ip); err != nil {
 		return nil, err
 	}
 	a := &Attachment{

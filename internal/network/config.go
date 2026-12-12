@@ -90,6 +90,7 @@ func (c Config) GatewayNet() *net.IPNet { return &net.IPNet{IP: c.Gateway, Mask:
 func (c Config) dir() string          { return filepath.Join(c.RunDir, "net", c.Bridge) }
 func (c Config) leaseDir() string     { return filepath.Join(c.dir(), "leases") }
 func (c Config) lockPath() string     { return filepath.Join(c.dir(), "lock") }
+func (c Config) lastPath() string     { return filepath.Join(c.dir(), "last-ip") }
 func (c Config) rulesetStamp() string { return filepath.Join(c.dir(), "ruleset.sha256") }
 func (c Config) leasePath(ip net.IP) string {
 	return filepath.Join(c.leaseDir(), ip.String())

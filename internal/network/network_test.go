@@ -104,23 +104,58 @@ func TestMACAndVethNames(t *testing.T) {
 	}
 }
 
-func TestAllocateLowestFree(t *testing.T) {
+func TestAllocateGoesRound(t *testing.T) {
 	c, _ := NewConfig("mcr0", "10.88.0.0/29", "/run/mcr") // hosts .1-.6, .1 is the gateway
 	var leases []Lease
+	var last net.IP
 	for _, want := range []string{"10.88.0.2", "10.88.0.3", "10.88.0.4", "10.88.0.5", "10.88.0.6"} {
-		ip, err := Allocate(c, leases)
+		ip, err := Allocate(c, leases, last)
 		if err != nil || ip.String() != want {
 			t.Fatalf("Allocate = %v, %v; want %s", ip, err, want)
 		}
 		leases = append(leases, Lease{IP: ip.String()})
+		last = ip
 	}
-	if _, err := Allocate(c, leases); err == nil {
+	if _, err := Allocate(c, leases, last); err == nil {
 		t.Fatal("allocated past the broadcast address")
 	}
-	// Freeing .3 makes it the next one handed out.
-	leases = append(leases[:1], leases[2:]...)
-	if ip, _ := Allocate(c, leases); ip.String() != "10.88.0.3" {
-		t.Fatalf("after release: %v", ip)
+	// Freeing .3 and then .5: the next allocation wraps past the network
+	// address and the gateway to .3, then .5 (not the just-freed one
+	// first).
+	leases = []Lease{{IP: "10.88.0.2"}, {IP: "10.88.0.4"}, {IP: "10.88.0.6"}}
+	ip, _ := Allocate(c, leases, last)
+	if ip.String() != "10.88.0.3" {
+		t.Fatalf("after wrap: %v", ip)
+	}
+	leases = append(leases, Lease{IP: ip.String()})
+	if ip, _ := Allocate(c, leases, ip); ip.String() != "10.88.0.5" {
+		t.Fatalf("next: %v", ip)
+	}
+	// A just-released address is not handed out again while others are
+	// free.
+	if ip, _ := Allocate(c, nil, net.ParseIP("10.88.0.2")); ip.String() != "10.88.0.3" {
+		t.Errorf("after releasing .2: %v", ip)
+	}
+	// A last address outside the subnet (the subnet was changed) starts
+	// from the bottom.
+	if ip, _ := Allocate(c, nil, net.ParseIP("192.168.0.9")); ip.String() != "10.88.0.2" {
+		t.Errorf("foreign last: %v", ip)
+	}
+}
+
+func TestLastAddressPersists(t *testing.T) {
+	c, _ := NewConfig("mcrt9", "10.88.0.0/24", t.TempDir())
+	if readLast(c) != nil {
+		t.Fatal("last address before any allocation")
+	}
+	if err := writeLast(c, net.ParseIP("10.88.0.7")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLast(c); got.String() != "10.88.0.7" {
+		t.Errorf("readLast = %v", got)
+	}
+	if leases, err := readLeases(c); err != nil || len(leases) != 0 {
+		t.Errorf("last-ip file read as a lease: %v %v", leases, err)
 	}
 }
 
@@ -243,7 +278,7 @@ func TestReclaimReleasesDeadLeases(t *testing.T) {
 		t.Errorf("dead lease's port not unpublished: %q", *scripts)
 	}
 	// Its address is free again; the live one's is not.
-	ip, err := Allocate(m.Config, got)
+	ip, err := Allocate(m.Config, got, nil)
 	if err != nil || ip.String() != "10.77.0.3" {
 		t.Errorf("Allocate = %v, %v", ip, err)
 	}
