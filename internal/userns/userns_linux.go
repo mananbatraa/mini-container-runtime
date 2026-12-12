@@ -114,7 +114,10 @@ func IDMappedTree(path string, ns *Namespace, readOnly bool) (int, error) {
 	if err != nil {
 		return -1, fmt.Errorf("open_tree %s: %w", path, err)
 	}
-	attr := unix.MountAttr{Attr_set: unix.MOUNT_ATTR_IDMAP, Userns_fd: uint64(ns.FD())}
+	// Private: the clone must not stay a peer of the host's mounts, or
+	// mounts and unmounts would propagate between the host and the
+	// container through it.
+	attr := unix.MountAttr{Attr_set: unix.MOUNT_ATTR_IDMAP, Userns_fd: uint64(ns.FD()), Propagation: unix.MS_PRIVATE}
 	if readOnly {
 		attr.Attr_set |= unix.MOUNT_ATTR_RDONLY
 	}

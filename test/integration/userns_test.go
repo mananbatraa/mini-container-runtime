@@ -253,9 +253,14 @@ func TestUserNamespaceIDMappedVolume(t *testing.T) {
 	if st.Uid != 0 || st.Gid != 0 {
 		t.Errorf("created on host as %d:%d, want 0:0", st.Uid, st.Gid)
 	}
-	// The host's tree fd is closed before the command runs.
-	if got := mustProbe(t, vol, "ls", "/proc/self/fd"); got != "0 1 2 3" {
-		t.Errorf("open fds in the container: %q", got)
+	// The host's tree fd is closed before the command runs: no fd but
+	// the standard streams (pipes from the test) and whatever the Go
+	// runtime opened itself, which is never a directory.
+	for _, line := range strings.Split(mustProbe(t, vol, "fds"), "\n") {
+		fd, target, _ := strings.Cut(line, " ")
+		if n, _ := strconv.Atoi(fd); n > 2 && (strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "/dev/") || strings.Contains(target, dir)) {
+			t.Errorf("fd %s open in the container: %q", fd, target)
+		}
 	}
 
 	// So far the directory's ancestors were 0700 (t.TempDir): the host

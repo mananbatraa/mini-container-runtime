@@ -94,6 +94,30 @@ func main() {
 			}
 		}
 		fmt.Println(n)
+	case "fds":
+		// "N TARGET" for each open fd but the one reading the directory.
+		self := "/proc/" + strconv.Itoa(os.Getpid()) + "/fd"
+		entries, err := os.ReadDir("/proc/self/fd")
+		check(err)
+		for _, e := range entries {
+			target, err := os.Readlink("/proc/self/fd/" + e.Name())
+			if err != nil || target == self {
+				continue
+			}
+			fmt.Printf("%s %s\n", e.Name(), target)
+		}
+	case "orphan":
+		// Leaves a grandchild to PID 1: a child starts it and exits at
+		// once; the grandchild exits shortly after, orphaned. Then counts
+		// the zombies in the pid namespace: PID 1 should have reaped it.
+		if len(args) > 0 && args[0] == "child" {
+			c := exec.Command("/proc/self/exe", "sleep", "0.2")
+			check(c.Start())
+			return
+		}
+		check(exec.Command("/proc/self/exe", "orphan", "child").Run())
+		time.Sleep(600 * time.Millisecond)
+		fmt.Printf("zombies=%d\n", zombies())
 	case "spawn":
 		n, err := strconv.Atoi(arg(args, 0))
 		check(err)
@@ -262,4 +286,25 @@ func check(err error) {
 func fail(msg string) {
 	fmt.Fprintln(os.Stderr, "probe:", msg)
 	os.Exit(3)
+}
+
+// zombies counts processes in state Z.
+func zombies() int {
+	entries, err := os.ReadDir("/proc")
+	check(err)
+	n := 0
+	for _, e := range entries {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		b, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		// pid (comm) S ...: the state follows the last ')'.
+		if i := strings.LastIndexByte(string(b), ')'); i >= 0 && i+2 < len(b) && b[i+2] == 'Z' {
+			n++
+		}
+	}
+	return n
 }

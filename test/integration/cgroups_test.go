@@ -59,7 +59,10 @@ func TestCgroupLimitsApplied(t *testing.T) {
 
 func TestPidsLimitEnforced(t *testing.T) {
 	requireCgroups(t)
-	got := mustProbe(t, []string{"--pids-limit", "5"}, "spawn", "20")
+	// The probe is a Go program, and each runtime thread is a pid: with
+	// one P it starts with few enough threads to stay under the limit
+	// itself (on a 4-CPU runner it once needed 6 just to start).
+	got := mustProbe(t, []string{"--pids-limit", "5", "-e", "GOMAXPROCS=1"}, "spawn", "20")
 	if !strings.HasPrefix(got, "spawned=") || strings.HasSuffix(got, "failed=0") {
 		t.Fatalf("spawn under pids.max=5: %q (want some failures)", got)
 	}
