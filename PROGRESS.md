@@ -36,6 +36,12 @@ Handoff notes between build runs. Newest first.
   treats a removed container as stopped (new integration test failed 3/3
   without the fix).
 - `procfs.Running` (pid + start time + not a zombie).
+- CI caught a hairpin bug: container -> host:published port -> other
+  container timed out on the runner (no `br_netfilter`, so the reply crossed
+  the bridge past conntrack); passed locally only because this sandbox loads
+  `br_netfilter`. Fixed with `ip saddr SUBNET oifname BRIDGE ct status dnat
+  masquerade`; reproduced and verified locally with
+  `bridge-nf-call-iptables=0`.
 - Tests: netlink encoding + privileged round trips in a throwaway netns;
   network unit tests (ports, config, IPAM, ruleset, resolv.conf, reclaim,
   detach); CLI/container tests; 6 bridge integration tests on their own

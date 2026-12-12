@@ -439,6 +439,13 @@ instead of skipping, and the job also fails if any test reports `SKIP`.
   addresses goes through the `output` hook; for `127.0.0.1` the DNAT'd
   packet leaves through the bridge, which needs `route_localnet` on it and a
   masquerade rule, or the container would answer `127.0.0.1` to itself.
+- **Hairpin traffic is masqueraded.** A container reaching another one
+  through a published port is DNAT'd straight back out of the bridge, and
+  the reply would cross the bridge directly, skipping conntrack, with the
+  wrong source address. It only worked by accident where `br_netfilter` was
+  loaded (this sandbox); on the CI runner it timed out. Masquerading
+  `ct status dnat` traffic leaving the bridge sends the reply back through
+  the host, as Docker does.
 - **MACs derived from addresses** (`02:42:` + the IPv4 bytes, as Docker
   does) and a fixed bridge MAC: an address handed to the next container
   keeps its MAC, so no neighbour cache entry goes stale, and the gateway's

@@ -133,6 +133,7 @@ func TestRuleset(t *testing.T) {
 		"add rule ip mcr_mcr0 output fib daddr type local dnat ip to meta l4proto . th dport map @published\n",
 		"add rule ip mcr_mcr0 postrouting ip saddr 10.88.0.0/16 oifname != \"mcr0\" masquerade\n",
 		"add rule ip mcr_mcr0 postrouting ip saddr 127.0.0.0/8 oifname \"mcr0\" masquerade\n",
+		"add rule ip mcr_mcr0 postrouting ip saddr 10.88.0.0/16 oifname \"mcr0\" ct status dnat masquerade\n",
 	} {
 		if !strings.Contains(r, want) {
 			t.Errorf("ruleset lacks %q:\n%s", want, r)

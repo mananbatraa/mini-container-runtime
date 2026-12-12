@@ -46,7 +46,8 @@ func NftTableExists(table string) bool {
 // are published. Traffic from the host itself to its own addresses
 // (including 127.0.0.1) goes through the output hook; for loopback that
 // also needs route_localnet on the bridge and masquerading, as the
-// container could not answer 127.0.0.1.
+// container could not answer 127.0.0.1. Containers reaching a published
+// port (hairpin) are masqueraded too.
 func Ruleset(c Config) string {
 	t := c.Table()
 	var b strings.Builder
@@ -67,6 +68,11 @@ func Ruleset(c Config) string {
 	}
 	fmt.Fprintf(&b, "add rule ip %s postrouting ip saddr %s oifname != %q masquerade\n", t, c.Subnet, c.Bridge)
 	fmt.Fprintf(&b, "add rule ip %s postrouting ip saddr 127.0.0.0/8 oifname %q masquerade\n", t, c.Bridge)
+	// Hairpin: a container reaching another one through a published port
+	// is DNAT'd back out of the bridge it came in on. The reply would go
+	// straight across the bridge, past conntrack (unless br_netfilter is
+	// loaded), with the wrong source; masquerading sends it via the host.
+	fmt.Fprintf(&b, "add rule ip %s postrouting ip saddr %s oifname %q ct status dnat masquerade\n", t, c.Subnet, c.Bridge)
 	return b.String()
 }
 
