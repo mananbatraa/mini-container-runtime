@@ -202,10 +202,20 @@ func reap(pid int) {
 	}
 }
 
-// HighFD duplicates fd to a number of at least 100 (close-on-exec) and
-// closes the original, so Dup targets like 3 and 4 never hit it.
+// MinHighFD is the lowest descriptor HighFD returns. Dup targets must stay
+// below it. It is also well below 64, the size of a new process's fd
+// table: growing the table in a multithreaded process waits for an RCU
+// grace period, which cost 20 ms per exec when this was 100.
+const MinHighFD = 16
+
+// HighFD moves fd to a number of at least MinHighFD (close-on-exec),
+// closing the original, so Dup targets like 3 and 4 never hit it. A fd
+// already that high is returned as is.
 func HighFD(fd int) (int, error) {
-	nfd, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 100)
+	if fd >= MinHighFD {
+		return fd, nil
+	}
+	nfd, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, MinHighFD)
 	if err != nil {
 		return -1, err
 	}

@@ -174,3 +174,32 @@ func TestJoinUserNamespaceFromAGoProgram(t *testing.T) {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+func TestHighFD(t *testing.T) {
+	var p [2]int
+	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(p[1]) }()
+	low := p[0]
+	if low >= MinHighFD {
+		t.Skipf("pipe fd %d is already high", low)
+	}
+	high, err := HighFD(low)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(high) }()
+	if high < MinHighFD || high >= 64 {
+		t.Errorf("HighFD = %d, want [%d, 64)", high, MinHighFD)
+	}
+	if _, err := unix.FcntlInt(uintptr(low), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+		t.Errorf("original fd %d still open", low)
+	}
+	if flags, _ := unix.FcntlInt(uintptr(high), unix.F_GETFD, 0); flags&unix.FD_CLOEXEC == 0 {
+		t.Error("moved fd is not close-on-exec")
+	}
+	if again, err := HighFD(high); err != nil || again != high {
+		t.Errorf("HighFD of a high fd = %d, %v", again, err)
+	}
+}
