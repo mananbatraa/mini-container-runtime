@@ -2,8 +2,10 @@ package procfs
 
 import (
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 const sample = `22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw
@@ -58,4 +60,37 @@ func TestSelf(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("/proc should be a mount point: %v %v", ok, err)
 	}
+}
+
+func TestRunning(t *testing.T) {
+	start, err := StartTime(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !Running(os.Getpid(), start) {
+		t.Error("self not running")
+	}
+	if Running(os.Getpid(), start+1) {
+		t.Error("a different start time must not match (pid reuse)")
+	}
+	if Running(0, 0) || Running(-1, 0) {
+		t.Error("pid <= 0 running")
+	}
+	cmd := exec.Command("true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	childStart, err := StartTime(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Not waited for, the child turns into a zombie: not running.
+	deadline := time.Now().Add(5 * time.Second)
+	for Running(cmd.Process.Pid, childStart) {
+		if time.Now().After(deadline) {
+			t.Fatal("exited child still counts as running")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = cmd.Wait()
 }

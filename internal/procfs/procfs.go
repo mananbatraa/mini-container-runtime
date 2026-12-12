@@ -115,3 +115,22 @@ func StartTime(pid int) (uint64, error) {
 	}
 	return ParseStartTime(string(b))
 }
+
+// Running reports whether pid exists, is the process that started at
+// start (not a reused pid), and is not a zombie waiting to be reaped.
+func Running(pid int, start uint64) bool {
+	if pid <= 0 {
+		return false
+	}
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	s := string(b)
+	got, err := ParseStartTime(s)
+	if err != nil || got != start {
+		return false
+	}
+	i := strings.LastIndexByte(s, ')')
+	return len(s) <= i+2 || (s[i+2] != 'Z' && s[i+2] != 'X')
+}

@@ -1,0 +1,277 @@
+package network
+
+import (
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestParsePort(t *testing.T) {
+	good := map[string]Port{
+		"8080:80":             {HostPort: 8080, ContainerPort: 80, Proto: "tcp"},
+		"53:53/udp":           {HostPort: 53, ContainerPort: 53, Proto: "udp"},
+		"127.0.0.1:8080:80":   {HostIP: "127.0.0.1", HostPort: 8080, ContainerPort: 80, Proto: "tcp"},
+		"0.0.0.0:9000:90/tcp": {HostPort: 9000, ContainerPort: 90, Proto: "tcp"},
+	}
+	for in, want := range good {
+		got, err := ParsePort(in)
+		if err != nil || got != want {
+			t.Errorf("ParsePort(%q) = %+v, %v; want %+v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"80", "0:80", "8080:0", "70000:80", "8080:80/sctp", "::1:8080:80", "a:b", "1.2.3:80:80", "1:2:3:4"} {
+		if p, err := ParsePort(in); err == nil {
+			t.Errorf("ParsePort(%q) = %+v, want an error", in, p)
+		}
+	}
+}
+
+func TestPortConflicts(t *testing.T) {
+	any8080 := Port{HostPort: 8080, ContainerPort: 80, Proto: "tcp"}
+	lo8080 := Port{HostIP: "127.0.0.1", HostPort: 8080, ContainerPort: 81, Proto: "tcp"}
+	other8080 := Port{HostIP: "10.0.0.5", HostPort: 8080, ContainerPort: 82, Proto: "tcp"}
+	udp8080 := Port{HostPort: 8080, ContainerPort: 80, Proto: "udp"}
+	cases := []struct {
+		a, b Port
+		want bool
+	}{
+		{any8080, any8080, true},
+		{any8080, lo8080, true}, // every address includes loopback
+		{lo8080, other8080, false},
+		{any8080, udp8080, false},
+		{lo8080, lo8080, true},
+	}
+	for _, c := range cases {
+		if got := c.a.Conflicts(c.b); got != c.want {
+			t.Errorf("%s vs %s = %v", c.a, c.b, got)
+		}
+		if got := c.b.Conflicts(c.a); got != c.want {
+			t.Errorf("not symmetric: %s vs %s", c.b, c.a)
+		}
+	}
+	if err := CheckPorts([]Port{any8080, lo8080}); err == nil {
+		t.Error("CheckPorts accepted a conflict")
+	}
+	if err := CheckPorts([]Port{lo8080, other8080, udp8080}); err != nil {
+		t.Errorf("CheckPorts: %v", err)
+	}
+	if got := FormatPorts([]Port{any8080, lo8080}); got != "0.0.0.0:8080->80/tcp, 127.0.0.1:8080->81/tcp" {
+		t.Errorf("FormatPorts = %q", got)
+	}
+}
+
+func TestConfig(t *testing.T) {
+	c, err := ConfigFromEnv(func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Bridge != "mcr0" || c.Subnet.String() != "10.88.0.0/16" || c.Gateway.String() != "10.88.0.1" || c.Table() != "mcr_mcr0" {
+		t.Fatalf("defaults = %+v", c)
+	}
+	if c.GatewayNet().String() != "10.88.0.1/16" {
+		t.Errorf("gateway net %s", c.GatewayNet())
+	}
+	for _, bad := range []struct{ bridge, subnet, dir string }{
+		{"0bad", "10.88.0.0/16", "/run"},
+		{"waytoolongbridge0", "10.88.0.0/16", "/run"},
+		{"br-x", "10.88.0.0/16", "/run"}, // nft identifiers: no dashes
+		{"mcr0", "10.88.0.1/16", "/run"},
+		{"mcr0", "fd00::/64", "/run"},
+		{"mcr0", "10.88.0.0/30", "/run"},
+		{"mcr0", "10.0.0.0/7", "/run"},
+		{"mcr0", "10.88.0.0/16", "run"},
+	} {
+		if _, err := NewConfig(bad.bridge, bad.subnet, bad.dir); err == nil {
+			t.Errorf("NewConfig(%+v) accepted", bad)
+		}
+	}
+}
+
+func TestMACAndVethNames(t *testing.T) {
+	if got := MACFor(net.ParseIP("10.88.1.2")).String(); got != "02:42:0a:58:01:02" {
+		t.Errorf("MACFor = %s", got)
+	}
+	c, _ := NewConfig("mcr0", "10.88.0.0/16", "/run/mcr")
+	if got := c.bridgeMAC().String(); got != "02:43:0a:58:00:01" {
+		t.Errorf("bridge MAC = %s", got)
+	}
+	name := HostVeth(strings.Repeat("ab", 32))
+	if name != "mcrabababababab" || len(name) > 15 {
+		t.Errorf("HostVeth = %q", name)
+	}
+}
+
+func TestAllocateLowestFree(t *testing.T) {
+	c, _ := NewConfig("mcr0", "10.88.0.0/29", "/run/mcr") // hosts .1-.6, .1 is the gateway
+	var leases []Lease
+	for _, want := range []string{"10.88.0.2", "10.88.0.3", "10.88.0.4", "10.88.0.5", "10.88.0.6"} {
+		ip, err := Allocate(c, leases)
+		if err != nil || ip.String() != want {
+			t.Fatalf("Allocate = %v, %v; want %s", ip, err, want)
+		}
+		leases = append(leases, Lease{IP: ip.String()})
+	}
+	if _, err := Allocate(c, leases); err == nil {
+		t.Fatal("allocated past the broadcast address")
+	}
+	// Freeing .3 makes it the next one handed out.
+	leases = append(leases[:1], leases[2:]...)
+	if ip, _ := Allocate(c, leases); ip.String() != "10.88.0.3" {
+		t.Fatalf("after release: %v", ip)
+	}
+}
+
+func TestRuleset(t *testing.T) {
+	c, _ := NewConfig("mcr0", "10.88.0.0/16", "/run/mcr")
+	r := Ruleset(c)
+	for _, want := range []string{
+		"add table ip mcr_mcr0\n",
+		"flush chain ip mcr_mcr0 prerouting\n",
+		"add rule ip mcr_mcr0 output fib daddr type local dnat ip to meta l4proto . th dport map @published\n",
+		"add rule ip mcr_mcr0 postrouting ip saddr 10.88.0.0/16 oifname != \"mcr0\" masquerade\n",
+		"add rule ip mcr_mcr0 postrouting ip saddr 127.0.0.0/8 oifname \"mcr0\" masquerade\n",
+	} {
+		if !strings.Contains(r, want) {
+			t.Errorf("ruleset lacks %q:\n%s", want, r)
+		}
+	}
+	// Address-specific mappings are looked up before the wildcard ones.
+	if strings.Index(r, "@published_addr") > strings.Index(r, "@published\n") {
+		t.Error("published_addr rule must come first")
+	}
+	ports := []Port{
+		{HostPort: 8080, ContainerPort: 80, Proto: "tcp"},
+		{HostIP: "127.0.0.1", HostPort: 5353, ContainerPort: 53, Proto: "udp"},
+	}
+	want := "create element ip mcr_mcr0 published { tcp . 8080 : 10.88.0.2 . 80 }\n" +
+		"create element ip mcr_mcr0 published_addr { 127.0.0.1 . udp . 5353 : 10.88.0.2 . 53 }\n"
+	if got := PublishScript(c, ports, "10.88.0.2"); got != want {
+		t.Errorf("PublishScript =\n%s\nwant\n%s", got, want)
+	}
+	if got := UnpublishScript(c, ports[1]); got != "delete element ip mcr_mcr0 published_addr { 127.0.0.1 . udp . 5353 }\n" {
+		t.Errorf("UnpublishScript = %q", got)
+	}
+}
+
+func TestResolvConf(t *testing.T) {
+	host := `# managed by systemd-resolved
+nameserver 127.0.0.53
+nameserver 1.1.1.1
+nameserver fe80::1%eth0
+search corp.example
+options edns0 trust-ad
+sortlist 10.0.0.0
+`
+	got := string(ResolvConf([]byte(host)))
+	want := "nameserver 1.1.1.1\nsearch corp.example\noptions edns0 trust-ad\n"
+	if got != want {
+		t.Errorf("ResolvConf =\n%s\nwant\n%s", got, want)
+	}
+	if got := string(ResolvConf([]byte("nameserver 127.0.0.53\n"))); got != "nameserver 8.8.8.8\nnameserver 8.8.4.4\n" {
+		t.Errorf("loopback only = %q", got)
+	}
+}
+
+func TestHostResolvConfPrefersUpstreamOverStub(t *testing.T) {
+	files := map[string]string{
+		"/etc/resolv.conf":                 "nameserver 127.0.0.53\nsearch lan\n",
+		"/run/systemd/resolve/resolv.conf": "nameserver 192.168.1.1\nsearch lan\n",
+	}
+	read := func(p string) ([]byte, error) {
+		if s, ok := files[p]; ok {
+			return []byte(s), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := string(HostResolvConf(read)); !strings.Contains(got, "192.168.1.1") {
+		t.Errorf("got %q", got)
+	}
+	files["/etc/resolv.conf"] = "nameserver 10.0.0.2\n"
+	if got := string(HostResolvConf(read)); got != "nameserver 10.0.0.2\n" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestHosts(t *testing.T) {
+	got := string(Hosts(net.ParseIP("10.88.0.2"), "web"))
+	if !strings.HasPrefix(got, "127.0.0.1\tlocalhost\n") || !strings.HasSuffix(got, "10.88.0.2\tweb\n") {
+		t.Errorf("Hosts = %q", got)
+	}
+}
+
+// fakeManager has no kernel side: leases only.
+func fakeManager(t *testing.T, alive map[int]bool) (*Manager, *[]string) {
+	t.Helper()
+	c, err := NewConfig("mcrt0", "10.77.0.0/24", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scripts []string
+	m := &Manager{
+		Config: c,
+		Nft:    func(s string) error { scripts = append(scripts, s); return nil },
+		Alive:  func(pid int, _ uint64) bool { return alive[pid] },
+	}
+	return m, &scripts
+}
+
+func TestReclaimReleasesDeadLeases(t *testing.T) {
+	m, scripts := fakeManager(t, map[int]bool{100: true})
+	live := Lease{IP: "10.77.0.2", ContainerID: "live", Pid: 100, HostVeth: "mcrlive"}
+	dead := Lease{IP: "10.77.0.3", ContainerID: "dead", Pid: 200, HostVeth: "mcrdead",
+		Ports: []Port{{HostPort: 8080, ContainerPort: 80, Proto: "tcp"}}}
+	for _, l := range []Lease{live, dead} {
+		if err := writeLease(m.Config, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := m.Leases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ContainerID != "live" {
+		t.Fatalf("live leases = %+v", got)
+	}
+	if _, err := os.Stat(filepath.Join(m.Config.leaseDir(), "10.77.0.3")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("dead lease file still there: %v", err)
+	}
+	if len(*scripts) != 1 || !strings.Contains((*scripts)[0], "delete element ip mcr_mcrt0 published { tcp . 8080 }") {
+		t.Errorf("dead lease's port not unpublished: %q", *scripts)
+	}
+	// Its address is free again; the live one's is not.
+	ip, err := Allocate(m.Config, got)
+	if err != nil || ip.String() != "10.77.0.3" {
+		t.Errorf("Allocate = %v, %v", ip, err)
+	}
+	// A published port held by a live lease conflicts.
+	live.Ports = []Port{{HostIP: "127.0.0.1", HostPort: 9000, ContainerPort: 90, Proto: "tcp"}}
+	if err := portConflict([]Lease{live}, []Port{{HostPort: 9000, ContainerPort: 1, Proto: "tcp"}}); err == nil ||
+		!strings.Contains(err.Error(), "already published by container live") {
+		t.Errorf("portConflict = %v", err)
+	}
+}
+
+func TestDetachOnlyTouchesItsContainer(t *testing.T) {
+	m, _ := fakeManager(t, map[int]bool{1: true, 2: true})
+	if err := m.Detach("nothing-yet"); err != nil { // no lease dir at all
+		t.Fatal(err)
+	}
+	for i, id := range []string{"a", "b"} {
+		if err := writeLease(m.Config, Lease{IP: nthHost(m.Config.Subnet, uint32(2+i)).String(), ContainerID: id, Pid: i + 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Detach("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Detach("a"); err != nil {
+		t.Fatalf("second detach: %v", err)
+	}
+	got, err := readLeases(m.Config)
+	if err != nil || len(got) != 1 || got[0].ContainerID != "b" {
+		t.Fatalf("leases = %+v, %v", got, err)
+	}
+}
