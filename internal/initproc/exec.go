@@ -37,12 +37,16 @@ type ExecConfig struct {
 	// Joined is set for the second helper that joinWithFork starts already
 	// inside every namespace.
 	Joined bool `json:"joined,omitempty"`
-	// PidNSFD is the container's pid namespace, open in the second helper.
-	// The first one can't make it join: a process whose children go to
-	// another pid namespace may not create threads, and the Go runtime
-	// starting up needs to. The second helper joins on its locked thread
-	// and forks the command from it, as the plain path does.
-	PidNSFD int `json:"pidNSFD,omitempty"`
+	// Inherited are namespaces the second helper joins itself, on its
+	// locked thread, from descriptors it inherited (see joinWithFork).
+	Inherited []InheritedNS `json:"inherited,omitempty"`
+}
+
+// InheritedNS is a namespace open at FD in the second exec helper.
+type InheritedNS struct {
+	Name string `json:"name"`
+	Flag int    `json:"flag"`
+	FD   int    `json:"fd"`
 }
 
 // Namespaces are joined in this order. The mount namespace comes last:
@@ -125,12 +129,8 @@ func startExec() (*os.Process, error) {
 	}
 	switch {
 	case cfg.Joined:
-		if cfg.PidNSFD > 0 {
-			err := unix.Setns(cfg.PidNSFD, unix.CLONE_NEWPID)
-			_ = unix.Close(cfg.PidNSFD)
-			if err != nil {
-				return nil, step("join namespace pid", err)
-			}
+		if err := joinInherited(cfg.Inherited); err != nil {
+			return nil, err
 		}
 	case cfg.UserNamespace:
 		return joinWithFork(&cfg)
@@ -214,6 +214,28 @@ func joinNamespaces(pid int, pidStart uint64) error {
 	for _, n := range fds {
 		if err := unix.Setns(n.fd, n.flag); err != nil {
 			return step("join namespace "+n.name, err)
+		}
+	}
+	return nil
+}
+
+// joinInherited joins namespaces from inherited descriptors on the
+// calling (locked) thread, like joinNamespaces.
+func joinInherited(list []InheritedNS) error {
+	defer func() {
+		for _, n := range list {
+			_ = unix.Close(n.FD)
+		}
+	}()
+	if len(list) == 0 {
+		return nil
+	}
+	if err := unix.Unshare(unix.CLONE_FS); err != nil {
+		return step("unshare fs", err)
+	}
+	for _, n := range list {
+		if err := unix.Setns(n.FD, n.Flag); err != nil {
+			return step("join namespace "+n.Name, err)
 		}
 	}
 	return nil

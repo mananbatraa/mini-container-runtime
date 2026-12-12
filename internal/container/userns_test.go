@@ -86,7 +86,7 @@ func TestCreateWithUserNamespaces(t *testing.T) {
 		t.Fatalf("freed block not reused: %+v %v", c.UserNS, err)
 	}
 
-	explicit := userns.Config{UIDs: []userns.IDMap{{0, 200000, 1000}}, GIDs: []userns.IDMap{{0, 300000, 1000}}}
+	explicit := userns.Config{UIDs: []userns.IDMap{{ContainerID: 0, HostID: 200000, Size: 1000}}, GIDs: []userns.IDMap{{ContainerID: 0, HostID: 300000, Size: 1000}}}
 	d, err := r.Create(CreateOptions{Image: testImage, UserNS: explicit})
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +98,7 @@ func TestCreateWithUserNamespaces(t *testing.T) {
 	bad := map[string]CreateOptions{
 		"auto and maps": {Image: testImage, UserNSAuto: true, UserNS: explicit},
 		"host network":  {Image: testImage, UserNSAuto: true, Network: NetworkHost},
-		"no root":       {Image: testImage, UserNS: userns.Config{UIDs: []userns.IDMap{{1, 5, 1}}, GIDs: []userns.IDMap{{0, 5, 1}}}},
+		"no root":       {Image: testImage, UserNS: userns.Config{UIDs: []userns.IDMap{{ContainerID: 1, HostID: 5, Size: 1}}, GIDs: []userns.IDMap{{ContainerID: 0, HostID: 5, Size: 1}}}},
 	}
 	for name, o := range bad {
 		if _, err := r.Create(o); err == nil {
@@ -128,7 +128,7 @@ func TestUserNamespaceNeedsTraversableAncestors(t *testing.T) {
 
 func TestExecConfigUserNamespace(t *testing.T) {
 	c := &Container{Config: Config{UserNS: userns.Config{
-		UIDs: []userns.IDMap{{0, 1, 1}}, GIDs: []userns.IDMap{{0, 1, 1}},
+		UIDs: []userns.IDMap{{ContainerID: 0, HostID: 1, Size: 1}}, GIDs: []userns.IDMap{{ContainerID: 0, HostID: 1, Size: 1}},
 	}}}
 	cfg, err := ExecConfig(c, ExecOptions{Args: []string{"sh"}})
 	if err != nil || !cfg.UserNamespace {

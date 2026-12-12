@@ -220,11 +220,11 @@ func HighFD(fd int) (int, error) {
 //go:norace
 //go:nosplit
 func forkChild(c *child, flags uintptr) (uintptr, syscall.Errno) {
-	syscall.RawSyscall6(unix.SYS_RT_SIGPROCMASK, unix.SIG_SETMASK,
+	_, _, _ = syscall.RawSyscall6(unix.SYS_RT_SIGPROCMASK, unix.SIG_SETMASK,
 		uintptr(unsafe.Pointer(&c.all)), uintptr(unsafe.Pointer(&c.oldMask)), 8, 0, 0)
 	pid, _, errno := syscall.RawSyscall6(unix.SYS_CLONE, flags|uintptr(unix.SIGCHLD), 0, 0, 0, 0, 0)
 	if errno != 0 || pid != 0 {
-		syscall.RawSyscall6(unix.SYS_RT_SIGPROCMASK, unix.SIG_SETMASK,
+		_, _, _ = syscall.RawSyscall6(unix.SYS_RT_SIGPROCMASK, unix.SIG_SETMASK,
 			uintptr(unsafe.Pointer(&c.oldMask)), 0, 8, 0, 0)
 		return pid, errno
 	}
@@ -267,10 +267,10 @@ func runChild(c *child) {
 	if errno == 0 {
 		if !c.exec {
 			for { // a holder: wait for SIGKILL with every signal blocked
-				syscall.RawSyscall6(unix.SYS_PPOLL, 0, 0, 0, 0, 0, 0)
+				_, _, _ = syscall.RawSyscall6(unix.SYS_PPOLL, 0, 0, 0, 0, 0, 0)
 			}
 		}
-		syscall.RawSyscall6(unix.SYS_RT_SIGPROCMASK, unix.SIG_SETMASK,
+		_, _, _ = syscall.RawSyscall6(unix.SYS_RT_SIGPROCMASK, unix.SIG_SETMASK,
 			uintptr(unsafe.Pointer(&c.oldMask)), 0, 8, 0, 0)
 		_, _, errno = syscall.RawSyscall6(unix.SYS_EXECVEAT, c.execFD,
 			uintptr(unsafe.Pointer(c.empty)),
@@ -279,9 +279,9 @@ func runChild(c *child) {
 	}
 	c.report[0], c.report[1] = int32(i), int32(errno)
 	if c.errFD != ^uintptr(0) {
-		syscall.RawSyscall(unix.SYS_WRITE, c.errFD, uintptr(unsafe.Pointer(&c.report[0])), 8)
+		_, _, _ = syscall.RawSyscall(unix.SYS_WRITE, c.errFD, uintptr(unsafe.Pointer(&c.report[0])), 8)
 	}
 	for {
-		syscall.RawSyscall(unix.SYS_EXIT_GROUP, 127, 0, 0)
+		_, _, _ = syscall.RawSyscall(unix.SYS_EXIT_GROUP, 127, 0, 0)
 	}
 }
