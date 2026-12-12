@@ -56,6 +56,7 @@ type CreateOptions struct {
 	Resources  cgroups.Resources
 	Mounts     []initproc.Mount
 	Readonly   bool
+	Init       bool
 	AutoRemove bool
 	Security   security.Profile
 	// UserNS gives the container its own user namespace with these
@@ -151,7 +152,7 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 		ID: id, Name: name, Image: o.ImageRef, ImageID: o.Image.ID,
 		DiffIDs: o.Image.DiffIDs, Args: args, Env: MergeEnv(o.Image.Config.Env, o.Env),
 		Cwd: cwd, User: user, Hostname: hostname, Network: network, Ports: o.Ports,
-		Resources: o.Resources, Mounts: o.Mounts, Readonly: o.Readonly,
+		Resources: o.Resources, Mounts: o.Mounts, Readonly: o.Readonly, Init: o.Init,
 		AutoRemove: o.AutoRemove, Security: o.Security, UserNS: o.UserNS,
 		CreatedAt: time.Now().UTC(),
 	}
@@ -289,7 +290,9 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 
 	cmd := exec.Command(initPath, InitArg)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdio.In, stdio.Out, stdio.Err
-	cmd.Env = []string{}
+	// One P keeps init's Go runtime to a few threads. They count against
+	// pids.max, and with --init init stays for the container's lifetime.
+	cmd.Env = []string{"GOMAXPROCS=1"}
 	// fds 3 and 4, then the idmapped bind mount trees (TreeFD says which).
 	cmd.ExtraFiles = append([]*os.File{cfgR, errW}, trees...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: cloneFlags(c, cg != nil)}
@@ -345,6 +348,7 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 		NewNetwork:      c.Network != NetworkHost,
 		CgroupNamespace: cg != nil,
 		ReadonlyRootfs:  c.Readonly,
+		Init:            c.Init,
 		// The generated /etc files go first: a user's -v can override them.
 		Mounts:        append(netMounts, mounts...),
 		Security:      c.Security,

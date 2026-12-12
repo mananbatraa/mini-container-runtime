@@ -220,6 +220,7 @@ type inspected struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
 	DisplayStatus string `json:"displayStatus"`
+	Init          bool   `json:"init"`
 	State         struct {
 		Status     string `json:"status"`
 		Pid        int    `json:"pid"`

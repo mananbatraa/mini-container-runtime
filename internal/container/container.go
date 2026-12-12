@@ -54,7 +54,10 @@ type Config struct {
 	Resources cgroups.Resources `json:"resources"`
 	Mounts    []initproc.Mount  `json:"mounts,omitempty"`
 	Readonly  bool              `json:"readonlyRootfs,omitempty"`
-	Security  security.Profile  `json:"security"`
+	// Init runs a minimal init as PID 1 that reaps zombies and forwards
+	// signals, with the command as its child (--init).
+	Init     bool             `json:"init,omitempty"`
+	Security security.Profile `json:"security"`
 	// UserNS maps the container's uids and gids to unprivileged host ids;
 	// zero means the container shares the host's user namespace.
 	UserNS    userns.Config `json:"userns,omitzero"`

@@ -388,6 +388,9 @@ func execProcess(cfg *Config) error {
 	if err := unix.Setresuid(id.UID, id.UID, id.UID); err != nil {
 		return step("setuid", err)
 	}
+	if cfg.Init {
+		return superviseChild(path, cfg.Args, env)
+	}
 	if err := unix.Exec(path, cfg.Args, env); err != nil {
 		return step("exec", fmt.Errorf("%s: %w", cfg.Args[0], err))
 	}

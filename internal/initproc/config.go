@@ -24,9 +24,12 @@ type Config struct {
 	NewNetwork bool `json:"newNetwork"`
 	// CgroupNamespace is true when the container has a cgroup namespace;
 	// cgroup2 is then mounted read-only at /sys/fs/cgroup.
-	CgroupNamespace bool    `json:"cgroupNamespace"`
-	ReadonlyRootfs  bool    `json:"readonlyRootfs,omitempty"`
-	Mounts          []Mount `json:"mounts,omitempty"`
+	CgroupNamespace bool `json:"cgroupNamespace"`
+	ReadonlyRootfs  bool `json:"readonlyRootfs,omitempty"`
+	// Init keeps init running as PID 1 after setup, reaping zombies and
+	// forwarding signals, with the command as its child.
+	Init   bool    `json:"init,omitempty"`
+	Mounts []Mount `json:"mounts,omitempty"`
 	// Security is applied last, just before exec.
 	Security security.Profile `json:"security"`
 	// UserNamespace is true when init runs in its own user namespace as a

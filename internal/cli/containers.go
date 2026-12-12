@@ -61,6 +61,7 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 	fs.Int64Var(&pids, "pids-limit", 0, "maximum number of processes")
 	fs.Var(&volumes, "v", "bind mount HOST:CONTAINER[:ro] (repeatable)")
 	fs.BoolVar(&o.create.Readonly, "read-only", false, "mount the root filesystem read-only")
+	fs.BoolVar(&o.create.Init, "init", false, "run a minimal init as PID 1 that reaps zombies and forwards signals")
 	fs.BoolVar(&rmAfter, "rm", false, "remove the container when it exits")
 	fs.StringVar(&entrypoint, "entrypoint", "", "override the image entrypoint")
 	fs.StringVar(&o.pull, "pull", "missing", "pull policy: missing, always or never")
