@@ -6,10 +6,13 @@
 containers: new PID, mount, UTS, IPC, network and cgroup namespaces, an
 overlayfs root built from the image layers, `pivot_root` into it, and cgroup v2
 limits on memory, CPU and process count. Processes are confined like
-Docker's defaults (14 capabilities, a seccomp filter), and `mcr exec` joins a
-running container. There's no Docker, containerd or runc
-underneath. Everything from the registry protocol up to `execve` is in this
-repository, in about 6,100 lines of Go (plus 4,600 lines of tests). The only
+Docker's defaults (14 capabilities, a seccomp filter), `--userns auto` gives a
+container its own user namespace (root inside is an unprivileged uid on the
+host, with image layers shown through idmapped mounts), and `mcr exec` joins a
+running container, user namespace included. There's no Docker, containerd or
+runc underneath. Everything from the registry protocol up to `execve` is in
+this repository, in about 7,400 lines of Go (plus 4,300 lines of tests), with
+no cgo. The only
 dependencies outside the standard library are `golang.org/x/sys` and a zstd
 decoder.
 
@@ -38,6 +41,15 @@ Seccomp:	2
 $ sudo mcr exec web mount -t tmpfs tmpfs /mnt
 mount: permission denied (are you root?)
 $ sudo mcr stop web && sudo mcr rm web
+
+$ sudo mcr run -d --name isolated --userns auto alpine:3.20 sleep 600 >/dev/null
+$ sudo mcr exec isolated sh -c 'id; cat /proc/self/uid_map; ls -l /etc/shadow'
+uid=0(root) gid=0(root) groups=1(bin),2(daemon),3(sys),4(adm),6(disk),10(wheel),11(floppy),20(dialout),26(tape),27(video)
+         0 1073741824      65536
+-rw-r-----    1 root     shadow         260 Apr 15  2026 /etc/shadow
+$ ps -o uid,cmd -C sleep        # on the host, the container's root is uid 2^30
+  UID CMD
+1073741824 sleep 600
 ```
 
 ## Features
@@ -48,13 +60,14 @@ $ sudo mcr stop web && sudo mcr rm web
 | Integrity | Every manifest, config and layer is checked against its sha256 digest and size, and each layer's **uncompressed** stream is checked against the config's `diff_id` while it is unpacked |
 | Layer store | One unpacked directory per diff ID, shared between images. Layers are unpacked in a staging dir and renamed in atomically, so concurrent pulls are safe. gzip, zstd and plain tar layers are supported |
 | Safe unpacking | `..`, absolute paths, symlink and hardlink tricks can't write outside the layer directory (symlinks are resolved with the layer as `/`). Whiteouts become overlayfs 0/0 char devices and `trusted.overlay.opaque` xattrs |
-| Namespaces | PID, mount, UTS, IPC, network (`--net none`, the default, gives a fresh namespace with loopback up; `--net host` shares the host's) and cgroup |
+| Namespaces | PID, mount, UTS, IPC, network (`--net none`, the default, gives a fresh namespace with loopback up; `--net host` shares the host's), cgroup, and optionally user |
+| User namespaces | `--userns auto` maps the container's ids 0-65535 to a block of host ids no other container uses (starting at 2^30); `--uidmap`/`--gidmap CONTAINER:HOST:SIZE` set them by hand. Image layers are shown through **idmapped mounts**, so a file the image ships as root is owned by the container's root, while the layer on disk stays shared and untouched (no chown copies). Root inside has its capabilities only over the container's own namespaces and files: host files are `nobody` to it |
 | Root filesystem | overlayfs (image layers read-only, a writable upper dir per container) mounted inside the container's own mount namespace, then `pivot_root(".", ".")`. `--read-only` and `-v host:ctr[:ro]` bind mounts are supported |
 | /proc, /dev, /sys | Fresh procfs, tmpfs `/dev` with the standard device nodes, private devpts, `/dev/shm`, read-only sysfs and cgroupfs. Docker's masked and read-only `/proc` paths are applied |
 | cgroups v2 | `-m`, `--cpus`, `--pids-limit` write `memory.max` (swap off), `cpu.max` and `pids.max`. The init process is born inside its cgroup via `clone3(CLONE_INTO_CGROUP)`, so it never runs unlimited. OOM kills are recorded and shown by `ps -a` |
 | Users | `-u name`, `-u uid:gid` and the image's `User` are resolved against the image's `/etc/passwd` and `/etc/group`, including supplementary groups |
 | Security | Docker's default capability bounding set (`CapBnd 00000000a80425fb`), `--cap-add`/`--cap-drop` (names or `ALL`), a seccomp-BPF filter compiled from scratch for amd64 and arm64 (no libseccomp), `--security-opt no-new-privileges`, `--security-opt seccomp=unconfined`, `--privileged` |
-| exec | `mcr exec [-e] [-w] [-u] [-i] CONTAINER CMD` joins the container's IPC, UTS, net, cgroup, PID and mount namespaces from pure Go, starts inside its cgroup (so it counts against its limits) and gets the same capabilities and filter as init |
+| exec | `mcr exec [-e] [-w] [-u] [-i] CONTAINER CMD` joins the container's user, IPC, UTS, net, cgroup, PID and mount namespaces from pure Go, starts inside its cgroup (so it counts against its limits) and gets the same capabilities and filter as init |
 | Lifecycle | `run` (foreground with signal forwarding, or `-d` under a monitor process), `ps`, `stop` (SIGTERM, then SIGKILL after `-t`), `kill`, `rm [-f]`, `logs`, `inspect`, `--rm` |
 | State | JSON config and state per container, written atomically under `flock`. A pid is only treated as alive if its `/proc/<pid>/stat` start time matches, which guards against pid reuse |
 
@@ -124,6 +137,31 @@ sequenceDiagram
   H-->>E: same exit status
 ```
 
+With a user namespace the parent does more before the clone, and exec has
+one more hop, because the kernel only lets a single-threaded process join a
+user namespace and a Go process never is one:
+
+```mermaid
+sequenceDiagram
+  participant P as mcr run / mcr exec
+  participant K as kernel
+  participant R as raw child (one thread, no Go runtime)
+  participant H2 as mcr __exec (second helper)
+  Note over P,K: run --userns auto
+  P->>K: raw clone(CLONE_NEWUSER) holder, write its uid_map/gid_map, open ns/user, kill it
+  P->>K: open_tree(layer, CLONE) + mount_setattr(MOUNT_ATTR_IDMAP, userns fd), per layer
+  P->>K: mount overlay at rootfs, lowerdir=/proc/self/fd/N:... (host mount namespace)
+  P->>K: clone3(NEWUSER|NEWNS|..., uid/gid maps, uid 0) /proc/self/exe __init
+  Note right of K: init binds rootfs onto itself (the inherited mount is locked), then as before
+  P->>K: detach the host's copy of the rootfs once init has exec'd
+  Note over P,H2: exec into that container
+  P->>R: raw clone from the first helper's locked thread
+  R->>K: setns(user), setgroups/setresgid/setresuid(0), setns(ipc, uts, net, cgroup)
+  R->>K: dup config pipe to fd 3, pid/mnt ns fds to 5 and 6, execveat(self, AT_EMPTY_PATH)
+  H2->>K: locked thread: unshare(CLONE_FS), setns(pid), setns(mnt)
+  H2->>H2: resolve user, confine, fork the command (as in the plain exec path)
+```
+
 If any setup step fails, init writes `{"step": ..., "message": ...}` to the
 error pipe (fd 4) instead, and the parent reports it, e.g.
 `container init: exec: "/bin/nope": executable file not found in $PATH`, with
@@ -144,6 +182,8 @@ exit code 127.
 | `internal/cgroups` | cgroup v2 limits, stats, kill and cleanup |
 | `internal/initproc` | Everything that runs inside the new namespaces before `execve`, and the `exec` helper |
 | `internal/security` | Capability sets, the seccomp-BPF deny list and its compiler, applying both to every thread |
+| `internal/userns` | Id mappings (parse, validate like the kernel, translate), `--userns auto` block allocation, creating a user namespace and idmapped layer clones |
+| `internal/rawproc` | Raw `clone(2)` of the calling thread that runs a fixed list of syscalls (`setns`, become root, `dup3`) and `execveat`, or holds a namespace until killed |
 | `internal/container` | Container config/state store, start/wait/stop/remove, the detached-mode monitor |
 | `internal/procfs`, `internal/fsutil`, `internal/units`, `internal/netutil` | mountinfo/stat parsing, atomic JSON + flock, size parsing, `lo` up via ioctl |
 | `test/probe` | Static Go binary baked into the integration-test image; each subcommand reports one fact (pid, hostname, interfaces, ...) |
@@ -165,6 +205,7 @@ mcr [--root DIR] COMMAND [ARGS...]
       -v /host:/ctr[:ro]   --read-only            --pull missing|always|never
       --cap-add CAP|ALL    --cap-drop CAP|ALL     --privileged
       --security-opt seccomp=unconfined           --security-opt no-new-privileges
+      --userns host|auto   --uidmap C:H:N         --gidmap C:H:N (default: as --uidmap)
   exec [-e KEY=VALUE] [-w DIR] [-u USER] [-i] CONTAINER COMMAND [ARG...]
   ps [-a] [-q]
   stop [-t SECONDS] CONTAINER...
@@ -187,6 +228,12 @@ Containers are referenced by name, full ID or a unique ID prefix.
 
 Requirements: Linux 5.7+ (for `clone3` with `CLONE_INTO_CGROUP`), root, Go
 1.26 to build, and the cgroup v2 unified hierarchy if you want resource limits.
+User namespaces need Linux 5.19+ (overlayfs over idmapped layers), an
+`MCR_ROOT` on a filesystem that supports idmapped mounts (ext4, xfs, btrfs),
+and every directory above `MCR_ROOT` searchable by others (`o+x`): the
+container's init runs as its remapped root and reaches its rootfs by path.
+`mcr` adds `o+x` (search, not read) to its own root and containers
+directories itself, and names any other directory that lacks it.
 
 ```bash
 make build                      # bin/mcr (static, CGO_ENABLED=0)
@@ -201,9 +248,9 @@ make lint                       # golangci-lint v2
 
 | Suite | Runs as | What it covers |
 | --- | --- | --- |
-| Unit (`internal/...`) | any user, `-race` | Reference parsing, auth challenges, registry client against `registrytest` (token flow, index platform selection, digest/size/diff ID mismatches, retries), hostile tar layers (`..`, absolute paths, symlink chains, hardlinks out of root), whiteouts in both modes, image store (layer sharing, concurrent pulls, tag moves, removal with layer GC), cgroup files against a fake hierarchy, user resolution, CLI flag parsing, capability resolution (Docker's default mask), every seccomp rule through a small BPF interpreter (foreign arch killed, x32, namespace clone flags, clone3 ENOSYS, capability-gated rules), the filter enforced by the real kernel in a child process, `PATH` lookup |
-| Integration (`test/integration`) | root | The real binary against an in-process registry serving an image built around `test/probe`: PID 1, hostname, mount isolation, loopback-only network, `--net host`, layers and whiteouts, overlay copy-on-write isolation, env/workdir/user/entrypoint, `--read-only`, bind mounts, `/dev` and masked `/proc` paths, init error reporting, detached lifecycle, graceful stop, SIGKILL escalation, `rm -f` cleanup, `--rm`, unique names, `rmi`, cgroup namespace, cgroup limits, pids limit enforcement, OOM kill; capabilities/seccomp/no_new_privs read back from `/proc/self/status`, mount and unshare refused unless `SYS_ADMIN`, `--cap-drop`, `--privileged`; `exec` namespaces, env/cwd/user, exit codes, stdin, signal forwarding, dying with the container, cgroup membership and pids limit |
-| Smoke (`scripts/smoke.sh`) | root | Real `alpine` and `busybox` images from Docker Hub |
+| Unit (`internal/...`) | any user, `-race` | Reference parsing, auth challenges, registry client against `registrytest` (token flow, index platform selection, digest/size/diff ID mismatches, retries), hostile tar layers (`..`, absolute paths, symlink chains, hardlinks out of root), whiteouts in both modes, image store (layer sharing, concurrent pulls, tag moves, removal with layer GC), cgroup files against a fake hierarchy, user resolution, CLI flag parsing, capability resolution (Docker's default mask), every seccomp rule through a small BPF interpreter (foreign arch killed, x32, namespace clone flags, clone3 ENOSYS, capability-gated rules), the filter enforced by the real kernel in a child process, `PATH` lookup, id-map validation and auto-block allocation, rawproc (fd moves, step errors, holder, joining a user namespace that `setns` refuses to a Go process), an overlay over an idmapped layer (as root) |
+| Integration (`test/integration`) | root | The real binary against an in-process registry serving an image built around `test/probe`: PID 1, hostname, mount isolation, loopback-only network, `--net host`, layers and whiteouts, overlay copy-on-write isolation, env/workdir/user/entrypoint, `--read-only`, bind mounts, `/dev` and masked `/proc` paths, init error reporting, detached lifecycle, graceful stop, SIGKILL escalation, `rm -f` cleanup, `--rm`, unique names, `rmi`, cgroup namespace, cgroup limits, pids limit enforcement, OOM kill; user namespaces (maps, image owners through idmapped layers, the host's view of init and upper-dir files, disjoint auto blocks, exec in the same user namespace, remapped root denied on host-root files, explicit maps with `--read-only`, invalid combinations); capabilities/seccomp/no_new_privs read back from `/proc/self/status`, mount and unshare refused unless `SYS_ADMIN`, `--cap-drop`, `--privileged`; `exec` namespaces, env/cwd/user, exit codes, stdin, signal forwarding, dying with the container, cgroup membership and pids limit |
+| Smoke (`scripts/smoke.sh`) | root | Real `alpine` and `busybox` images from Docker Hub, including `--userns auto` runs and exec (built with cgo, which caught a bug the static integration binary could not) |
 
 CI runs the unit tests unprivileged, then **every** test as root on an
 Ubuntu 24.04 runner (cgroup v2) with `MCR_REQUIRE_INTEGRATION=1` and
@@ -272,6 +319,39 @@ instead of skipping, and the job also fails if any test reports `SKIP`.
   is 0, as with `docker exec`. One trap: Go's `Pdeathsig` makes the child
   kill itself when `getppid()` changed, and across a pid namespace it is
   always 0, so it can't be used there.
+- **Idmapped layers, not chowned copies.** Docker's userns-remap keeps a
+  second, chowned copy of every layer per mapping. Here each layer is
+  cloned with `open_tree(OPEN_TREE_CLONE)` and given the container's mapping
+  with `mount_setattr(MOUNT_ATTR_IDMAP)`; the clones are never attached
+  anywhere, overlayfs gets them as `lowerdir=/proc/self/fd/N`, and the
+  layer directories stay shared by every container. A mapping needs a user
+  namespace to describe it, so the parent makes a throwaway one: a raw child
+  cloned with `CLONE_NEWUSER` that only blocks, whose maps are written and
+  whose `ns/user` is opened before it is killed.
+- **The host mounts a userns container's overlay.** A remapped root may not
+  create idmapped mounts, so the parent mounts the overlay before the clone
+  and init inherits it with its mount namespace. In a user namespace that
+  inherited mount is locked and `pivot_root` refuses it (`EINVAL`), so init
+  first binds it onto itself, which makes a mount it owns (runc does the
+  same). Locked flags also mean every read-only remount repeats the mount's
+  `nosuid`/`nodev`/`noexec`/atime flags read back with `statfs`, and `/dev`
+  nodes are bind mounts of the host's because `mknod` needs host
+  privileges.
+- **Joining a user namespace without cgo.** `setns(CLONE_NEWUSER)` fails
+  with `EINVAL` in any multithreaded process. `internal/rawproc` clones the
+  locked thread with raw `clone(2)` (all signals blocked) and the child runs
+  only `//go:nosplit` code making raw syscalls: join the user namespace,
+  `setgroups`/`setresgid`/`setresuid` to 0 (otherwise exec would recompute
+  capabilities for an unmapped uid and drop them all), join IPC, UTS, net
+  and cgroup, `dup3` the fds the next stage needs, restore the signal mask
+  and `execveat` this binary from an fd. The second helper joins the pid
+  and mount namespaces itself, on a locked thread: a process whose children
+  go to another pid namespace can't create threads, which the Go runtime
+  does while starting, and inside the container's mount namespace a cgo
+  build's dynamic loader can't be found (the smoke test caught that one).
+  The fds are moved to 16 and up, not 100: growing a multithreaded
+  process's fd table waits for an RCU grace period, which made every
+  userns exec 15 ms slower.
 - **Hermetic integration tests.** The test image is built in memory around a
   static Go probe binary and served by `registrytest`, so the privileged
   suite needs no network and no distro image, and runs in about 3 seconds.
@@ -289,15 +369,21 @@ Measured on the development sandbox (Linux 6.18, 2 vCPU). Median and p95 over
 | `run --rm alpine true` with capabilities + seccomp (run 2) | 13.7 ms | 15.0 ms |
 | same, `--security-opt seccomp=unconfined` | 13.0 ms | 14.4 ms |
 | `exec CONTAINER true` (helper, 6 `setns`, filter, fork, exec) | 10.4 ms | 12.0 ms |
+| `run --rm alpine true`, run 3 baseline (4 vCPU) | 12.4 ms | 13.5 ms |
+| `run --rm --userns auto alpine true` (holder userns, idmapped layer, host overlay mount) | 14.1 ms | 14.8 ms |
+| `exec CONTAINER true` into a `--userns auto` container (raw child + second helper) | 12.7 ms | 13.9 ms |
 | host `/bin/true`, for reference | 1.3 ms | |
 | `pull python:3.13-slim` (4 layers, 127 MiB unpacked, via mirror.gcr.io) | 4.2 s | |
 
 ## Limitations and next steps
 
-See [PROGRESS.md](PROGRESS.md). The main gaps are user namespaces (root in a
-container is still uid 0 on the host, with Docker's reduced capability set
-and syscall filter, the same trade-off as Docker without userns-remap),
-bridge networking with port publishing, a pty for `-t`, and an allow-list
-seccomp profile. `--pids-limit` counts threads, and a Go process (the probe,
+See [PROGRESS.md](PROGRESS.md). User namespaces are opt-in (`--userns auto`),
+as in Docker; without one, root in a container is uid 0 on the host with
+Docker's reduced capability set and syscall filter. `--userns` doesn't
+combine with `--net host` (the host's network namespace belongs to the host's
+user namespace), and bind mounts (`-v`) are not idmapped, so their files show
+as `nobody` unless the host ids fall in the container's range. The other
+gaps are bridge networking with port publishing, a pty for `-t`, and an
+allow-list seccomp profile. `--pids-limit` counts threads, and a Go process (the probe,
 the exec helper) uses about five, so very small limits leave little room for
 `exec`.

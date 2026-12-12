@@ -2,6 +2,54 @@
 
 Handoff notes between build runs. Newest first.
 
+## Run 3: Dec 11 2026, 10:40 PM
+
+### Done
+- **User namespaces**: `--userns auto` (lowest free 65536-id block at 2^30 that no
+  container uses, picked under the store lock) and `--uidmap/--gidmap C:H:N`
+  (gidmap defaults to uidmap). Mappings validated like the kernel (overlaps, 340
+  lines, `(uid_t)-1`) and root must be mapped. Stored in the container config
+  (`userns`); old state without it reads as none. `--net host` is refused with a
+  user namespace.
+- **Idmapped layers** (`internal/userns`): a throwaway userns with the mapping
+  (raw child, maps written, `ns/user` opened, child killed), each layer cloned
+  with `open_tree` + `mount_setattr(MOUNT_ATTR_IDMAP)`, overlay mounted by the
+  host at rootfs with `lowerdir=/proc/self/fd/N`; upper dir chowned to the mapped
+  root. Layers stay shared and untouched on disk.
+- **init in a user namespace**: started as the namespace's root (Go UidMappings +
+  Credential 0), binds the inherited (locked) rootfs onto itself before
+  `pivot_root`, binds host `/dev` nodes instead of mknod, read-only remounts keep
+  the locked flags (`statfs`). The host detaches its copy once init has exec'd.
+  Container dirs get `o+x` (search only); ancestors without it are named in the
+  error.
+- **`internal/rawproc`**: raw `clone(2)` child running only nosplit raw syscalls
+  (setns, become root, dup3, execveat) or holding a namespace. Used for the holder
+  and for **exec into a userns container**: the raw child joins user/ipc/uts/net/
+  cgroup and re-execs `__exec`; that second helper joins pid + mnt on its locked
+  thread (pid: a process whose children go to another pid ns can't create
+  threads; mnt: a cgo build's loader isn't in the container).
+- Perf fix: moving fds to >=100 grew the fd table, which waits for an RCU grace
+  period in a multithreaded process (22 ms); now >=16. Userns exec 27.7 -> 12.7 ms.
+- Tests: userns unit tests (parse/validate/translate/auto), rawproc tests (incl.
+  joining a userns that setns refuses to Go), idmapped overlay test, store/CLI
+  tests, 6 integration tests, 6 smoke checks. README: features, userns sequence
+  diagram, 3 design decisions, benchmarks, limitations.
+
+### Test status
+- Local (sandbox, root): `go test -race ./...` all packages pass (same 4
+  cgroup-limit skips as before; every userns test runs here). Unit tests for
+  rawproc/userns/container/cli also pass as uid 65534. golangci-lint: 0 issues.
+  Smoke 24/24 (cgroup checks skip locally).
+- CI on 817969b, all 4 jobs green: 189 test results pass as root (0 fail, 0 skip),
+  including all userns integration tests on Ubuntu 24.04; smoke 27/27.
+
+### Next steps
+1. Bridge networking: `mcr0` bridge, veth pair, IPAM, NAT via nftables, `-p`
+   (with userns: create the veth from the host, move it into the container ns).
+2. Idmapped bind mounts (`-v src:dst:idmap`).
+3. `-t` (pty) for run and exec, `--init`-style zombie reaping, `mcr stats`, `mcr prune`.
+4. Allow-list seccomp profile (Docker's default), or load a JSON profile.
+
 ## Run 2: Dec 11 2026, 4:40 PM
 
 ### Done
