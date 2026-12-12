@@ -254,11 +254,13 @@ func TestUserNamespaceIDMappedVolume(t *testing.T) {
 		t.Errorf("created on host as %d:%d, want 0:0", st.Uid, st.Gid)
 	}
 	// The host's tree fd is closed before the command runs: no fd but
-	// the standard streams (pipes from the test) and whatever the Go
-	// runtime opened itself, which is never a directory.
+	// the standard streams (pipes from the test) and what the Go runtime
+	// keeps open itself (since Go 1.25 it reads cgroup cpu.max to size
+	// GOMAXPROCS). A leaked tree shows as its mount point, /data.
 	for _, line := range strings.Split(mustProbe(t, vol, "fds"), "\n") {
 		fd, target, _ := strings.Cut(line, " ")
-		if n, _ := strconv.Atoi(fd); n > 2 && (strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "/dev/") || strings.Contains(target, dir)) {
+		runtimeFile := strings.HasPrefix(target, "/sys/fs/cgroup/") || strings.HasPrefix(target, "/dev/")
+		if n, _ := strconv.Atoi(fd); n > 2 && (strings.HasPrefix(target, "/") && !runtimeFile || strings.Contains(target, dir)) {
 			t.Errorf("fd %s open in the container: %q", fd, target)
 		}
 	}
