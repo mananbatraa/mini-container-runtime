@@ -2,6 +2,67 @@
 
 Handoff notes between build runs. Newest first.
 
+## Run 4: Dec 12 2026, 10:40 AM
+
+### Done
+- **Bridge networking** (`--net bridge`; the default stays `none`):
+  - `internal/netlink`: rtnetlink client from the kernel ABI (attribute and
+    message encoding, extended-ack errors, bridge with fixed MAC, veth pair
+    whose peer is created inside another netns via `IFLA_NET_NS_FD`,
+    link up/master, IPv4 address, default route, `DialNetns` = socket opened
+    inside a namespace by a briefly switched locked thread).
+  - `internal/network`: config from `MCR_BRIDGE` / `MCR_BRIDGE_SUBNET` /
+    `MCR_RUN_DIR` (defaults `mcr0`, `10.88.0.0/16`, `/run/mcr`), host-wide
+    lease IPAM under one flock (lease = ip + container + init pid/start time +
+    ports; dead or zombie owners reclaimed on the next allocation), MAC derived
+    from the IP, `-p [IP:]HOST:CTR[/tcp|udp]` with conflict checks, nftables
+    table `ip mcr_<bridge>` (two DNAT maps, masquerade, loopback masquerade +
+    `route_localnet`), `create element` so two containers can't share a host
+    port, ruleset re-applied only when its digest changes or the table is
+    gone, `resolv.conf` (loopback servers dropped, systemd-resolved upstream
+    file preferred, 8.8.8.8 fallback) and `hosts` generation, Attach/Detach/
+    Leases/Prune.
+  - Runtime: the host attaches the network after clone while init waits for
+    its config, then binds `/etc/hosts` + `/etc/resolv.conf` (chowned to the
+    remapped root with `--userns`). Detach on every exit path (wait, failed
+    start, settle after a dead monitor, rm). State records the attachment.
+  - CLI: `--net bridge`, `-p` (repeatable), PORTS column in `ps`,
+    `mcr network ls|prune`, env vars in usage.
+- Perf: `run --rm --net bridge` 74 -> 20 ms p50 (none: 16 ms) by leaving the
+  veth to the kernel (explicit delete waited for an RCU grace period) and
+  caching the ruleset (a chain flush is a 30 ms commit).
+- **Bug fix**: `mcr stop` on a `run -d --rm` container failed with "no such
+  container" because the monitor removed it while stop waited; settle now
+  treats a removed container as stopped (new integration test failed 3/3
+  without the fix).
+- `procfs.Running` (pid + start time + not a zombie).
+- Tests: netlink encoding + privileged round trips in a throwaway netns;
+  network unit tests (ports, config, IPAM, ruleset, resolv.conf, reclaim,
+  detach); CLI/container tests; 6 bridge integration tests on their own
+  bridge `mcrt0`/`10.213.7.0/24` (eth0 + MAC + hosts/resolv, c2c without NAT,
+  host to container, published ports incl. 127.0.0.1-only mapping and
+  conflicts, egress masqueraded into a fake "internet" netns, userns +
+  bridge, stale lease reclaim); smoke +13 bridge checks (egress required in
+  CI via `SMOKE_REQUIRE_EGRESS=1`).
+- CI: installs nftables if missing and inserts iptables FORWARD accepts for
+  `mcr0`/`mcrt0` (Docker on the runner sets FORWARD to DROP).
+- README: features row, demo, bridge sequence diagram, package rows, usage,
+  env vars, 6 design decisions, benchmarks, limitations.
+
+### Test status
+- Local (sandbox, root): `go test -race ./...` all packages pass: 216 test
+  results (166 top-level), 0 fail, 4 skips (the same cgroup-limit tests as
+  before; this sandbox's controllers are on cgroup v1). golangci-lint
+  v2.16: 0 issues. Smoke 37/37 (cgroup and egress checks skip locally: no
+  v2 controllers, no direct internet).
+
+### Next steps
+1. Idmapped bind mounts (`-v src:dst:idmap`).
+2. `-t` (pty) for run and exec, `--init`-style zombie reaping, `mcr stats`, `mcr prune`.
+3. Networking extras: random host port for `-p CTR`, port ranges, user-defined
+   networks with container-name DNS, IPv6.
+4. Allow-list seccomp profile (Docker's default), or load a JSON profile.
+
 ## Run 3: Dec 11 2026, 10:40 PM
 
 ### Done

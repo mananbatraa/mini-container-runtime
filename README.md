@@ -8,11 +8,13 @@ overlayfs root built from the image layers, `pivot_root` into it, and cgroup v2
 limits on memory, CPU and process count. Processes are confined like
 Docker's defaults (14 capabilities, a seccomp filter), `--userns auto` gives a
 container its own user namespace (root inside is an unprivileged uid on the
-host, with image layers shown through idmapped mounts), and `mcr exec` joins a
-running container, user namespace included. There's no Docker, containerd or
-runc underneath. Everything from the registry protocol up to `execve` is in
-this repository, in about 7,400 lines of Go (plus 4,300 lines of tests), with
-no cgo. The only
+host, with image layers shown through idmapped mounts), `mcr exec` joins a
+running container, user namespace included, and `--net bridge -p 8080:80`
+puts a container on a host bridge with NAT and published ports, configured
+over a netlink client written for this project. There's no Docker,
+containerd, runc or CNI plugin underneath. Everything from the registry
+protocol up to `execve` is in this repository, in about 9,200 lines of Go
+(plus 5,300 lines of tests), with no cgo. The only
 dependencies outside the standard library are `golang.org/x/sys` and a zstd
 decoder.
 
@@ -50,6 +52,21 @@ uid=0(root) gid=0(root) groups=1(bin),2(daemon),3(sys),4(adm),6(disk),10(wheel),
 $ ps -o uid,cmd -C sleep        # on the host, the container's root is uid 2^30
   UID CMD
 1073741824 sleep 600
+
+$ sudo mcr run -d --rm --name web --net bridge -p 8080:80 busybox:1.37 httpd -f -p 80 -h /etc >/dev/null
+$ sudo mcr ps
+CONTAINER ID   IMAGE          COMMAND                    CREATED       STATUS   PID     MEMORY   PORTS                  NAMES
+70371865ecd0   busybox:1.37   "httpd -f -p 80 -h /etc"   seconds ago   Up 1s    29890   -        0.0.0.0:8080->80/tcp   web
+$ curl -s localhost:8080/hostname          # published port, DNAT through an nftables map
+70371865ecd0
+$ sudo mcr run --rm --net bridge busybox:1.37 wget -qO- http://10.88.0.2/hosts   # container to container
+127.0.0.1	localhost
+::1	localhost ip6-localhost ip6-loopback
+10.88.0.2	70371865ecd0
+$ sudo mcr network ls
+bridge mcr0  subnet 10.88.0.0/16  gateway 10.88.0.1  nftables table ip mcr_mcr0
+IP          CONTAINER ID   PID     HOST VETH         PORTS
+10.88.0.2   70371865ecd0   29890   mcr70371865ecd0   0.0.0.0:8080->80/tcp
 ```
 
 ## Features
@@ -60,7 +77,8 @@ $ ps -o uid,cmd -C sleep        # on the host, the container's root is uid 2^30
 | Integrity | Every manifest, config and layer is checked against its sha256 digest and size, and each layer's **uncompressed** stream is checked against the config's `diff_id` while it is unpacked |
 | Layer store | One unpacked directory per diff ID, shared between images. Layers are unpacked in a staging dir and renamed in atomically, so concurrent pulls are safe. gzip, zstd and plain tar layers are supported |
 | Safe unpacking | `..`, absolute paths, symlink and hardlink tricks can't write outside the layer directory (symlinks are resolved with the layer as `/`). Whiteouts become overlayfs 0/0 char devices and `trusted.overlay.opaque` xattrs |
-| Namespaces | PID, mount, UTS, IPC, network (`--net none`, the default, gives a fresh namespace with loopback up; `--net host` shares the host's), cgroup, and optionally user |
+| Namespaces | PID, mount, UTS, IPC, network (`--net none`, the default, gives a fresh namespace with loopback up; `--net bridge` adds `eth0` on the host bridge; `--net host` shares the host's), cgroup, and optionally user |
+| Bridge network | `--net bridge`: a `mcr0` bridge holding the subnet's gateway (`10.88.0.0/16` by default), a veth pair per container whose far end is created directly in the container's namespace as `eth0`, an address from a host-wide lease-based IPAM, a MAC derived from the address, a default route, and generated `/etc/hosts` and `/etc/resolv.conf`. Outbound traffic is masqueraded; `-p [IP:]HOST:CONTAINER[/tcp\|udp]` publishes ports through one nftables map lookup, reachable from other machines, from the host (`127.0.0.1` too) and from other containers. Works with `--userns auto`. `mcr network ls` shows leases, `mcr network prune` removes the bridge and table |
 | User namespaces | `--userns auto` maps the container's ids 0-65535 to a block of host ids no other container uses (starting at 2^30); `--uidmap`/`--gidmap CONTAINER:HOST:SIZE` set them by hand. Image layers are shown through **idmapped mounts**, so a file the image ships as root is owned by the container's root, while the layer on disk stays shared and untouched (no chown copies). Root inside has its capabilities only over the container's own namespaces and files: host files are `nobody` to it |
 | Root filesystem | overlayfs (image layers read-only, a writable upper dir per container) mounted inside the container's own mount namespace, then `pivot_root(".", ".")`. `--read-only` and `-v host:ctr[:ro]` bind mounts are supported |
 | /proc, /dev, /sys | Fresh procfs, tmpfs `/dev` with the standard device nodes, private devpts, `/dev/shm`, read-only sysfs and cgroupfs. Docker's masked and read-only `/proc` paths are applied |
@@ -82,11 +100,16 @@ flowchart LR
     img --> arc[archive.Unpack]
     rt --> cg[cgroups.Manager]
     rt --> cs[container.Store]
+    rt --> nw[network.Manager]
+    nw --> nl[netlink.Conn]
   end
   reg -- "HTTPS: token, manifests, blobs" --> R[(OCI registry)]
   arc --> L[("layers/&lt;diffID&gt;/diff")]
   cg --> CG[("/sys/fs/cgroup/mcr/&lt;id&gt;")]
   cs --> S[("containers/&lt;id&gt;/config.json, state.json, upper/, work/")]
+  nw --> LS[("/run/mcr/net/&lt;bridge&gt;/leases/&lt;ip&gt;")]
+  nw -- "nft -f: table ip mcr_&lt;bridge&gt;" --> NF[(nftables)]
+  nl -- "RTM_NEWLINK / NEWADDR / NEWROUTE" --> BR["bridge mcr0 + veth pairs"]
   rt -- "clone3(NEWPID|NEWNS|NEWUTS|NEWIPC|NEWNET|NEWCGROUP, INTO_CGROUP)" --> init
   subgraph C["new namespaces"]
     init["mcr __init (PID 1)"] -- "execve" --> app[user command]
@@ -113,6 +136,31 @@ sequenceDiagram
   I->>K: execve(command), which closes fd 4 (CLOEXEC)
   K-->>P: EOF on the error pipe means the exec succeeded
   P->>P: record running state (pid + start time), wait, record exit code, remove cgroup
+```
+
+With `--net bridge` the host wires the network while init is still waiting
+for its config, so nothing in the container runs before `eth0` is ready, and
+a remapped root never has to touch host interfaces:
+
+```mermaid
+sequenceDiagram
+  participant P as mcr run (parent)
+  participant L as lease dir + lock (/run/mcr/net/mcr0)
+  participant K as kernel (rtnetlink, nftables)
+  participant I as mcr __init (blocked on fd 3)
+  P->>K: clone3(... CLONE_NEWNET ...) /proc/self/exe __init
+  P->>L: flock; reclaim leases whose pid + start time is gone
+  P->>L: refuse host ports held by a live lease
+  P->>K: bridge mcr0 (fixed MAC) + gateway address, up; ip_forward, route_localnet
+  P->>K: nft -f ruleset (only if its digest changed or the table is missing)
+  P->>L: lowest free address
+  P->>K: RTM_NEWLINK veth: host end mcr<id>, peer "eth0" + MAC created in /proc/<pid>/ns/net
+  P->>K: host end: master mcr0, up
+  P->>K: socket inside the container's netns: lo + eth0 up, address, default route
+  P->>K: nft create element published { tcp . 8080 : 10.88.0.2 . 80 }
+  P->>L: write lease (ip, container, pid + start time, ports)
+  P->>I: config JSON with /etc/hosts + /etc/resolv.conf bind mounts
+  Note over P,K: on exit: delete the map elements and the lease;<br/>the veth goes away with the namespace
 ```
 
 `mcr exec` doesn't create anything; it joins what init built:
@@ -185,6 +233,8 @@ exit code 127.
 | `internal/userns` | Id mappings (parse, validate like the kernel, translate), `--userns auto` block allocation, creating a user namespace and idmapped layer clones |
 | `internal/rawproc` | Raw `clone(2)` of the calling thread that runs a fixed list of syscalls (`setns`, become root, `dup3`) and `execveat`, or holds a namespace until killed |
 | `internal/container` | Container config/state store, start/wait/stop/remove, the detached-mode monitor |
+| `internal/netlink` | rtnetlink from the kernel ABI: attribute encoding, bridges, veth pairs into another namespace, addresses, routes, extended-ack errors, and sockets opened inside another network namespace |
+| `internal/network` | The bridge network: config, lease IPAM, port parsing and conflicts, the nftables ruleset and map elements, `resolv.conf`/`hosts` generation, attach/detach/prune |
 | `internal/procfs`, `internal/fsutil`, `internal/units`, `internal/netutil` | mountinfo/stat parsing, atomic JSON + flock, size parsing, `lo` up via ioctl |
 | `test/probe` | Static Go binary baked into the integration-test image; each subcommand reports one fact (pid, hostname, interfaces, ...) |
 | `test/integration` | Runs the real binary as root against an in-process registry |
@@ -200,7 +250,8 @@ mcr [--root DIR] COMMAND [ARGS...]
   run [OPTIONS] IMAGE [COMMAND [ARG...]]
       --name NAME          -d (detach)            --rm
       -e KEY[=VALUE]       -w DIR                 -u USER[:GROUP]
-      --hostname NAME      --net none|host        --entrypoint CMD
+      --hostname NAME      --net none|bridge|host --entrypoint CMD
+      -p [IP:]HOST:CTR[/tcp|udp] (repeatable, --net bridge)
       -m 256m              --cpus 0.5             --pids-limit 100
       -v /host:/ctr[:ro]   --read-only            --pull missing|always|never
       --cap-add CAP|ALL    --cap-drop CAP|ALL     --privileged
@@ -213,6 +264,7 @@ mcr [--root DIR] COMMAND [ARGS...]
   rm [-f] CONTAINER...
   logs CONTAINER
   inspect CONTAINER
+  network ls | prune
 ```
 
 | Variable | Default | Meaning |
@@ -221,6 +273,9 @@ mcr [--root DIR] COMMAND [ARGS...]
 | `MCR_CGROUP_ROOT` | found in `/proc/self/mountinfo` | cgroup2 mount to use |
 | `MCR_REGISTRY_MIRROR` | (none) | Host that serves `docker.io` pulls, e.g. `mirror.gcr.io` |
 | `MCR_INSECURE_REGISTRIES` | (none) | Comma-separated hosts reached over plain HTTP (loopback always is) |
+| `MCR_BRIDGE` | `mcr0` | Bridge for `--net bridge` (also names the nftables table `mcr_<bridge>`) |
+| `MCR_BRIDGE_SUBNET` | `10.88.0.0/16` | Its IPv4 subnet; the first host address is the gateway |
+| `MCR_RUN_DIR` | `/run/mcr` | Host-wide runtime state (leases and the network lock), shared by every `MCR_ROOT` |
 
 Containers are referenced by name, full ID or a unique ID prefix.
 
@@ -234,6 +289,11 @@ and every directory above `MCR_ROOT` searchable by others (`o+x`): the
 container's init runs as its remapped root and reaches its rootfs by path.
 `mcr` adds `o+x` (search, not read) to its own root and containers
 directories itself, and names any other directory that lacks it.
+`--net bridge` needs the `nft` command (nftables). If Docker runs on the same
+host it sets the iptables `FORWARD` policy to `DROP`, which also drops what
+`mcr0` forwards; allow it the way Docker's docs describe for other bridges:
+`iptables -I FORWARD -i mcr0 -j ACCEPT; iptables -I FORWARD -o mcr0 -j ACCEPT`
+(CI does this).
 
 ```bash
 make build                      # bin/mcr (static, CGO_ENABLED=0)
@@ -248,9 +308,9 @@ make lint                       # golangci-lint v2
 
 | Suite | Runs as | What it covers |
 | --- | --- | --- |
-| Unit (`internal/...`) | any user, `-race` | Reference parsing, auth challenges, registry client against `registrytest` (token flow, index platform selection, digest/size/diff ID mismatches, retries), hostile tar layers (`..`, absolute paths, symlink chains, hardlinks out of root), whiteouts in both modes, image store (layer sharing, concurrent pulls, tag moves, removal with layer GC), cgroup files against a fake hierarchy, user resolution, CLI flag parsing, capability resolution (Docker's default mask), every seccomp rule through a small BPF interpreter (foreign arch killed, x32, namespace clone flags, clone3 ENOSYS, capability-gated rules), the filter enforced by the real kernel in a child process, `PATH` lookup, id-map validation and auto-block allocation, rawproc (fd moves, step errors, holder, joining a user namespace that `setns` refuses to a Go process), an overlay over an idmapped layer (as root) |
-| Integration (`test/integration`) | root | The real binary against an in-process registry serving an image built around `test/probe`: PID 1, hostname, mount isolation, loopback-only network, `--net host`, layers and whiteouts, overlay copy-on-write isolation, env/workdir/user/entrypoint, `--read-only`, bind mounts, `/dev` and masked `/proc` paths, init error reporting, detached lifecycle, graceful stop, SIGKILL escalation, `rm -f` cleanup, `--rm`, unique names, `rmi`, cgroup namespace, cgroup limits, pids limit enforcement, OOM kill; user namespaces (maps, image owners through idmapped layers, the host's view of init and upper-dir files, disjoint auto blocks, exec in the same user namespace, remapped root denied on host-root files, explicit maps with `--read-only`, invalid combinations); capabilities/seccomp/no_new_privs read back from `/proc/self/status`, mount and unshare refused unless `SYS_ADMIN`, `--cap-drop`, `--privileged`; `exec` namespaces, env/cwd/user, exit codes, stdin, signal forwarding, dying with the container, cgroup membership and pids limit |
-| Smoke (`scripts/smoke.sh`) | root | Real `alpine` and `busybox` images from Docker Hub, including `--userns auto` runs and exec (built with cgo, which caught a bug the static integration binary could not) |
+| Unit (`internal/...`) | any user, `-race` | Netlink attribute/message encoding and error decoding (plus bridge/veth/address/route round trips in a throwaway network namespace as root), `-p` parsing and conflicts, subnet validation, IPAM, the nftables script, `resolv.conf` filtering, stale-lease reclaim, reference parsing, auth challenges, registry client against `registrytest` (token flow, index platform selection, digest/size/diff ID mismatches, retries), hostile tar layers (`..`, absolute paths, symlink chains, hardlinks out of root), whiteouts in both modes, image store (layer sharing, concurrent pulls, tag moves, removal with layer GC), cgroup files against a fake hierarchy, user resolution, CLI flag parsing, capability resolution (Docker's default mask), every seccomp rule through a small BPF interpreter (foreign arch killed, x32, namespace clone flags, clone3 ENOSYS, capability-gated rules), the filter enforced by the real kernel in a child process, `PATH` lookup, id-map validation and auto-block allocation, rawproc (fd moves, step errors, holder, joining a user namespace that `setns` refuses to a Go process), an overlay over an idmapped layer (as root) |
+| Integration (`test/integration`) | root | The real binary against an in-process registry serving an image built around `test/probe`: PID 1, hostname, mount isolation, loopback-only network, `--net host`, layers and whiteouts, overlay copy-on-write isolation, env/workdir/user/entrypoint, `--read-only`, bind mounts, `/dev` and masked `/proc` paths, init error reporting, detached lifecycle, graceful stop, SIGKILL escalation, `rm -f` cleanup, `--rm`, unique names, `rmi`, cgroup namespace, cgroup limits, pids limit enforcement, OOM kill; user namespaces (maps, image owners through idmapped layers, the host's view of init and upper-dir files, disjoint auto blocks, exec in the same user namespace, remapped root denied on host-root files, explicit maps with `--read-only`, invalid combinations); capabilities/seccomp/no_new_privs read back from `/proc/self/status`, mount and unshare refused unless `SYS_ADMIN`, `--cap-drop`, `--privileged`; `exec` namespaces, env/cwd/user, exit codes, stdin, signal forwarding, dying with the container, cgroup membership and pids limit; bridge networking (eth0 address and derived MAC, `/etc/hosts` and `resolv.conf`, container to container without NAT, host to container, published ports on loopback/host address/from another container, address-specific mappings, port conflicts, ports freed on `rm`, egress masqueraded to a fake "internet" namespace, bridge + `--userns auto`, a crashed container's lease reclaimed) on a test bridge of its own |
+| Smoke (`scripts/smoke.sh`) | root | Real `alpine` and `busybox` images from Docker Hub, including `--userns auto` runs and exec, and bridge networking with `busybox httpd` behind published ports, `curl` from the host and egress to the internet (required in CI) (built with cgo, which caught a bug the static integration binary could not) |
 
 CI runs the unit tests unprivileged, then **every** test as root on an
 Ubuntu 24.04 runner (cgroup v2) with `MCR_REQUIRE_INTEGRATION=1` and
@@ -352,6 +412,41 @@ instead of skipping, and the job also fails if any test reports `SKIP`.
   The fds are moved to 16 and up, not 100: growing a multithreaded
   process's fd table waits for an RCU grace period, which made every
   userns exec 15 ms slower.
+- **The host configures the container's network from outside.** CNI-style
+  plugins `setns` a thread into the container's namespace; here the veth
+  peer is created *in* the namespace (`IFLA_NET_NS_FD` on the peer) and
+  configured through a netlink socket opened there by one briefly switched,
+  locked thread (a socket stays bound to the namespace it was created in).
+  init has nothing to do but bring `lo` up, and a user-namespaced container
+  needs no privileges over host links.
+- **Leases tied to a process, not to a state file.** Each address is a file
+  under `/run/mcr/net/<bridge>/leases/` recording the container's init pid
+  and start time, taken under one `flock`. Every allocation first reclaims
+  leases whose process is gone (or a zombie), including their published
+  ports, so a `kill -9`'d monitor or a deleted `MCR_ROOT` can't leak an
+  address or block a port. Leases live on tmpfs and die with the boot, as
+  the containers do. The address pool is host-wide, so several state roots
+  share one bridge safely.
+- **One map lookup for every published port.** The table has two nftables
+  maps, `(proto, port) -> (container ip, port)` and the same keyed by host
+  address too, and one `dnat` rule per hook reading them. Publishing is
+  `create element`, which fails the transaction if the key is taken, so two
+  containers can never share a host port even if they race. The ruleset is
+  re-applied (atomically: maps kept, chains flushed and refilled) only when
+  its digest changes or the table disappears, because a chain flush costs a
+  30 ms kernel commit.
+- **Loopback works for published ports.** Traffic from the host to its own
+  addresses goes through the `output` hook; for `127.0.0.1` the DNAT'd
+  packet leaves through the bridge, which needs `route_localnet` on it and a
+  masquerade rule, or the container would answer `127.0.0.1` to itself.
+- **MACs derived from addresses** (`02:42:` + the IPv4 bytes, as Docker
+  does) and a fixed bridge MAC: an address handed to the next container
+  keeps its MAC, so no neighbour cache entry goes stale, and the gateway's
+  MAC doesn't change as ports join and leave the bridge.
+- **The kernel deletes the veth.** Detaching only removes map elements and
+  the lease; the veth pair disappears with the container's namespace.
+  Deleting it explicitly waited for an RCU grace period and made every
+  bridge container 55 ms slower to exit (74 ms -> 20 ms per `run --rm`).
 - **Hermetic integration tests.** The test image is built in memory around a
   static Go probe binary and served by `registrytest`, so the privileged
   suite needs no network and no distro image, and runs in about 3 seconds.
@@ -372,8 +467,14 @@ Measured on the development sandbox (Linux 6.18, 2 vCPU). Median and p95 over
 | `run --rm alpine true`, run 3 baseline (4 vCPU) | 12.4 ms | 13.5 ms |
 | `run --rm --userns auto alpine true` (holder userns, idmapped layer, host overlay mount) | 14.1 ms | 14.8 ms |
 | `exec CONTAINER true` into a `--userns auto` container (raw child + second helper) | 12.7 ms | 13.9 ms |
+| `run --rm busybox true`, run 4 baseline | 16.3 ms | 18.1 ms |
+| `run --rm --net bridge busybox true` (lease, veth, netns config; ruleset cached) | 20.0 ms | 22.3 ms |
+| same, before leaving the veth to the kernel and caching the ruleset | 74.2 ms | 92.1 ms |
 | host `/bin/true`, for reference | 1.3 ms | |
 | `pull python:3.13-slim` (4 layers, 127 MiB unpacked, via mirror.gcr.io) | 4.2 s | |
+
+The run 4 rows (bridge networking) are 25 runs each and their second column
+is p90.
 
 ## Limitations and next steps
 
@@ -382,8 +483,11 @@ as in Docker; without one, root in a container is uid 0 on the host with
 Docker's reduced capability set and syscall filter. `--userns` doesn't
 combine with `--net host` (the host's network namespace belongs to the host's
 user namespace), and bind mounts (`-v`) are not idmapped, so their files show
-as `nobody` unless the host ids fall in the container's range. The other
-gaps are bridge networking with port publishing, a pty for `-t`, and an
-allow-list seccomp profile. `--pids-limit` counts threads, and a Go process (the probe,
+as `nobody` unless the host ids fall in the container's range. The bridge
+network is IPv4 only, has one bridge per host (no user-defined networks or
+container DNS names), needs both ports in `-p` (no random host port, no
+ranges), and doesn't detect a host process already listening on a published
+port (Docker's userland proxy would). The other gaps are a pty for `-t` and
+an allow-list seccomp profile. `--pids-limit` counts threads, and a Go process (the probe,
 the exec helper) uses about five, so very small limits leave little room for
 `exec`.
