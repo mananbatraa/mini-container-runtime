@@ -38,8 +38,12 @@ Handoff notes between build runs. Newest first.
 - Local (sandbox, root): all packages pass, with and without `-race`; integration
   suite passes with the same 3 cgroup-limit skips as run 1 (plus the new
   `TestExecRunsInTheContainersCgroup`, also cgroup-only). golangci-lint: 0 issues.
-- CI: see the latest run on main (the run for 57006a6 failed on
-  `TestPidsLimitEnforced`; fixed in 318f94d).
+- CI (3725b2f, all 4 jobs green): as root on Ubuntu 24.04 with cgroup v2, 169 test
+  results pass (top-level + subtests), 0 fail, 0 skip, including
+  `TestPidsLimitEnforced` and `TestExecRunsInTheContainersCgroup`; smoke 21/21.
+  Earlier runs this session failed and were fixed: 57006a6 (`--pids-limit 5` broken
+  by LockOSThread's extra thread) and 318f94d (smoke builds with cgo, where
+  AllThreadsSyscall returns ENOTSUP).
 
 ### Next steps
 1. User namespaces (`--userns`, uid/gid maps; idmapped mounts or chown for upper).
