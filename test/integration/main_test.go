@@ -25,6 +25,7 @@ import (
 var (
 	mcrBin    string
 	stateRoot string
+	runDir    string
 	reg       *rt.Registry
 	probeRef  string
 	skipAll   string
@@ -71,6 +72,7 @@ func run(m *testing.M) int {
 		panic(err)
 	}
 	stateRoot = filepath.Join(tmp, "state")
+	runDir = filepath.Join(tmp, "run")
 
 	reg = rt.New()
 	defer reg.Close()
@@ -107,6 +109,9 @@ func run(m *testing.M) int {
 	for _, id := range strings.Fields(out) {
 		mcrRaw("rm", "-f", id)
 	}
+	if out, code := mcrRaw("network", "prune"); code != 0 {
+		fmt.Fprintf(os.Stderr, "network prune: %s\n", out)
+	}
 	return code
 }
 
@@ -141,8 +146,17 @@ type result struct {
 	code           int
 }
 
+// Test bridge: its own name, subnet and lease directory, so the suite
+// neither depends on nor disturbs a real mcr0.
+const (
+	testBridge  = "mcrt0"
+	testSubnet  = "10.213.7.0/24"
+	testGateway = "10.213.7.1"
+)
+
 func mcrEnv() []string {
-	return append(os.Environ(), "MCR_ROOT="+stateRoot)
+	return append(os.Environ(), "MCR_ROOT="+stateRoot,
+		"MCR_BRIDGE="+testBridge, "MCR_BRIDGE_SUBNET="+testSubnet, "MCR_RUN_DIR="+runDir)
 }
 
 func mcrRaw(args ...string) (string, int) {

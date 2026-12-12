@@ -2,6 +2,7 @@ package container
 
 import (
 	"errors"
+	"net"
 	"os"
 	"reflect"
 	"strings"
@@ -9,8 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/mananbatraa/mini-container-runtime/internal/cgroups"
 	"github.com/mananbatraa/mini-container-runtime/internal/image"
+	netpkg "github.com/mananbatraa/mini-container-runtime/internal/network"
 	"github.com/mananbatraa/mini-container-runtime/internal/oci"
 	"github.com/mananbatraa/mini-container-runtime/internal/security"
 )
@@ -124,11 +128,61 @@ func TestCreateValidation(t *testing.T) {
 		"relative mount":    {Image: testImage, Mounts: []initprocMount{{Source: "rel", Target: "/x"}}},
 		"limits w/o cgroup": {Image: testImage, Resources: cgroups.Resources{PidsMax: 5}},
 		"tiny memory":       {Image: testImage, Resources: cgroups.Resources{MemoryMax: 1024}},
+		"ports w/o bridge":  {Image: testImage, Ports: []netpkg.Port{{HostPort: 80, ContainerPort: 80, Proto: "tcp"}}},
+		"conflicting ports": {Image: testImage, Network: NetworkBridge, Ports: []netpkg.Port{
+			{HostPort: 80, ContainerPort: 80, Proto: "tcp"}, {HostIP: "127.0.0.1", HostPort: 80, ContainerPort: 81, Proto: "tcp"},
+		}},
 	}
 	for name, o := range cases {
 		if _, err := r.Create(o); err == nil {
 			t.Errorf("%s: Create succeeded", name)
 		}
+	}
+}
+
+func TestCreateBridgeKeepsPorts(t *testing.T) {
+	r := newRuntime(t)
+	ports := []netpkg.Port{{HostPort: 8080, ContainerPort: 80, Proto: "tcp"}}
+	c, err := r.Create(CreateOptions{Image: testImage, Network: NetworkBridge, Ports: ports})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := r.Containers.Load(c.ID)
+	if err != nil || loaded.Network != NetworkBridge || !reflect.DeepEqual(loaded.Ports, ports) {
+		t.Fatalf("loaded %+v, %v", loaded, err)
+	}
+	if f := cloneFlags(loaded, false); f&unix.CLONE_NEWNET == 0 {
+		t.Error("bridge containers need their own network namespace")
+	}
+	// Without a manager (no valid bridge config) starting fails cleanly.
+	if _, _, err := r.attachNetwork(loaded, 1, 0); err == nil {
+		t.Error("attach without a manager succeeded")
+	}
+}
+
+func TestNetworkFilesBelongToTheContainersRoot(t *testing.T) {
+	r := newRuntime(t)
+	c, err := r.Create(CreateOptions{Image: testImage, Network: NetworkBridge, Hostname: "web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := readHostFile
+	readHostFile = func(string) ([]byte, error) { return []byte("nameserver 127.0.0.53\nsearch lan\n"), nil }
+	t.Cleanup(func() { readHostFile = old })
+	mounts, err := r.writeNetworkFiles(c, net.ParseIP("10.88.0.9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mounts) != 2 || mounts[0].Target != "/etc/resolv.conf" || mounts[1].Target != "/etc/hosts" || mounts[0].ReadOnly {
+		t.Fatalf("mounts %+v", mounts)
+	}
+	resolv, _ := os.ReadFile(mounts[0].Source)
+	if string(resolv) != "search lan\nnameserver 8.8.8.8\nnameserver 8.8.4.4\n" {
+		t.Errorf("resolv.conf %q", resolv)
+	}
+	hosts, _ := os.ReadFile(mounts[1].Source)
+	if !strings.HasSuffix(string(hosts), "10.88.0.9\tweb\n") {
+		t.Errorf("hosts %q", hosts)
 	}
 }
 

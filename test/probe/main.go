@@ -6,6 +6,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -180,6 +181,44 @@ func main() {
 		fmt.Println(l)
 	case "ppid":
 		fmt.Println(os.Getppid())
+	case "addrs":
+		// "IFACE CIDR" for every IPv4 address but loopback's.
+		ifs, err := net.Interfaces()
+		check(err)
+		for _, i := range ifs {
+			addrs, err := i.Addrs()
+			check(err)
+			for _, a := range addrs {
+				if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() {
+					fmt.Printf("%s %s %s\n", i.Name, n, i.HardwareAddr)
+				}
+			}
+		}
+	case "serve":
+		// A TCP server that answers each connection with who it is and
+		// who it sees, then closes; prints "listening" once ready.
+		ln, err := net.Listen("tcp", ":"+arg(args, 0))
+		check(err)
+		fmt.Println("listening")
+		host, _ := os.Hostname()
+		for {
+			c, err := ln.Accept()
+			check(err)
+			_, _ = fmt.Fprintf(c, "hello from %s to %s\n", host, c.RemoteAddr())
+			_ = c.Close()
+		}
+	case "dial":
+		// Connect to ADDR and print what the server says.
+		c, err := net.DialTimeout("tcp", arg(args, 0), 5*time.Second)
+		check(err)
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		b, err := io.ReadAll(c)
+		check(err)
+		fmt.Print(string(b))
+	case "resolve":
+		addrs, err := net.LookupHost(arg(args, 0))
+		check(err)
+		fmt.Println(strings.Join(addrs, " "))
 	default:
 		fail("unknown command " + os.Args[1])
 	}

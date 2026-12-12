@@ -18,6 +18,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/container"
 	"github.com/mananbatraa/mini-container-runtime/internal/image"
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
+	"github.com/mananbatraa/mini-container-runtime/internal/network"
 	"github.com/mananbatraa/mini-container-runtime/internal/security"
 	"github.com/mananbatraa/mini-container-runtime/internal/units"
 	"github.com/mananbatraa/mini-container-runtime/internal/userns"
@@ -45,6 +46,7 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 		privileged             bool
 		usernsMode             string
 		uidMaps, gidMaps       stringList
+		publish                stringList
 	)
 	fs.StringVar(&o.create.Name, "name", "", "container name")
 	fs.BoolVar(&o.detach, "d", false, "run in the background and print the container ID")
@@ -52,7 +54,8 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 	fs.StringVar(&o.create.Cwd, "w", "", "working directory inside the container")
 	fs.StringVar(&o.create.User, "u", "", "user[:group] to run as (name or id)")
 	fs.StringVar(&o.create.Hostname, "hostname", "", "container hostname (default: short ID)")
-	fs.StringVar(&o.create.Network, "net", container.NetworkNone, "network: none (own namespace, loopback only) or host")
+	fs.StringVar(&o.create.Network, "net", container.NetworkNone, "network: none (own namespace, loopback only), bridge (eth0 on the host bridge, NAT) or host")
+	fs.Var(&publish, "p", "publish a port, [HOST_IP:]HOST_PORT:CONTAINER_PORT[/tcp|udp] (repeatable; --net bridge)")
 	fs.StringVar(&memory, "m", "", "memory limit, e.g. 256m")
 	fs.Float64Var(&cpus, "cpus", 0, "CPU limit, e.g. 0.5")
 	fs.Int64Var(&pids, "pids-limit", 0, "maximum number of processes")
@@ -111,6 +114,16 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 			return nil, usageError{err}
 		}
 		o.create.Mounts = append(o.create.Mounts, m)
+	}
+	for _, v := range publish {
+		p, err := network.ParsePort(v)
+		if err != nil {
+			return nil, usageError{err}
+		}
+		o.create.Ports = append(o.create.Ports, p)
+	}
+	if len(o.create.Ports) > 0 && o.create.Network != container.NetworkBridge {
+		return nil, usageError{errors.New("-p needs --net bridge")}
 	}
 	sec, err := ParseSecurity(capAdd, capDrop, securityOpts, privileged)
 	if err != nil {
@@ -260,6 +273,11 @@ func (a *app) run(args []string) (int, error) {
 	rt, err := a.runtime()
 	if err != nil {
 		return 0, err
+	}
+	if o.create.Network == container.NetworkBridge {
+		if _, err := network.ConfigFromEnv(a.env.Getenv); err != nil {
+			return 0, err
+		}
 	}
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	img, err := a.resolveImage(ctx, rt.Images, o)
@@ -448,7 +466,7 @@ func (a *app) ps(args []string) error {
 	}
 	tw := tabwriter.NewWriter(a.env.Stdout, 0, 4, 3, ' ', 0)
 	if !*quiet {
-		_, _ = fmt.Fprintln(tw, "CONTAINER ID\tIMAGE\tCOMMAND\tCREATED\tSTATUS\tPID\tMEMORY\tNAMES")
+		_, _ = fmt.Fprintln(tw, "CONTAINER ID\tIMAGE\tCOMMAND\tCREATED\tSTATUS\tPID\tMEMORY\tPORTS\tNAMES")
 	}
 	for _, c := range list {
 		status := container.DisplayStatus(c)
@@ -459,17 +477,18 @@ func (a *app) ps(args []string) error {
 			_, _ = fmt.Fprintln(tw, c.ShortID())
 			continue
 		}
-		pid, mem := "-", "-"
+		pid, mem, ports := "-", "-", ""
 		if status == container.Running {
 			pid = fmt.Sprint(c.State.Pid)
+			ports = network.FormatPorts(c.Ports)
 			if rt.Cgroups != nil {
 				if s, err := rt.Cgroups.Load(c.ID).Stats(); err == nil && s.MemoryCurrent > 0 {
 					mem = image.HumanBytes(s.MemoryCurrent)
 				}
 			}
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			c.ShortID(), c.Image, quoteCommand(c.Args), ago(c.CreatedAt), describe(c, status), pid, mem, c.Name)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			c.ShortID(), c.Image, quoteCommand(c.Args), ago(c.CreatedAt), describe(c, status), pid, mem, ports, c.Name)
 	}
 	return tw.Flush()
 }

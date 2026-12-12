@@ -17,6 +17,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/digest"
 	"github.com/mananbatraa/mini-container-runtime/internal/image"
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
+	netpkg "github.com/mananbatraa/mini-container-runtime/internal/network"
 	"github.com/mananbatraa/mini-container-runtime/internal/overlay"
 	"github.com/mananbatraa/mini-container-runtime/internal/procfs"
 	"github.com/mananbatraa/mini-container-runtime/internal/security"
@@ -35,6 +36,8 @@ type Runtime struct {
 	Cgroups *cgroups.Manager
 	// InitPath is re-executed as the container's init (default /proc/self/exe).
 	InitPath string
+	// Network attaches bridge-mode containers; nil refuses them.
+	Network *netpkg.Manager
 }
 
 // CreateOptions are the user's choices for a new container.
@@ -49,6 +52,7 @@ type CreateOptions struct {
 	User       string
 	Hostname   string
 	Network    string
+	Ports      []netpkg.Port
 	Resources  cgroups.Resources
 	Mounts     []initproc.Mount
 	Readonly   bool
@@ -78,8 +82,16 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 	if network == "" {
 		network = NetworkNone
 	}
-	if network != NetworkNone && network != NetworkHost {
-		return nil, fmt.Errorf("unknown network mode %q (want none or host)", network)
+	switch network {
+	case NetworkNone, NetworkHost, NetworkBridge:
+	default:
+		return nil, fmt.Errorf("unknown network mode %q (want none, bridge or host)", network)
+	}
+	if len(o.Ports) > 0 && network != NetworkBridge {
+		return nil, errors.New("publishing ports (-p) needs --net bridge")
+	}
+	if err := netpkg.CheckPorts(o.Ports); err != nil {
+		return nil, err
 	}
 	if o.UserNSAuto && o.UserNS.Enabled() {
 		return nil, errors.New("--userns auto and explicit id mappings are mutually exclusive")
@@ -130,7 +142,7 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 	cfg := Config{
 		ID: id, Name: name, Image: o.ImageRef, ImageID: o.Image.ID,
 		DiffIDs: o.Image.DiffIDs, Args: args, Env: MergeEnv(o.Image.Config.Env, o.Env),
-		Cwd: cwd, User: user, Hostname: hostname, Network: network,
+		Cwd: cwd, User: user, Hostname: hostname, Network: network, Ports: o.Ports,
 		Resources: o.Resources, Mounts: o.Mounts, Readonly: o.Readonly,
 		AutoRemove: o.AutoRemove, Security: o.Security, UserNS: o.UserNS,
 		CreatedAt: time.Now().UTC(),
@@ -210,7 +222,7 @@ func cloneFlags(c *Container, withCgroupNS bool) uintptr {
 	if c.UserNS.Enabled() {
 		flags |= unix.CLONE_NEWUSER
 	}
-	if c.Network == NetworkNone {
+	if c.Network != NetworkHost {
 		flags |= unix.CLONE_NEWNET
 	}
 	if withCgroupNS {
@@ -286,6 +298,22 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 		_ = cfgW.Close()
 		return nil, r.failStart(c, cg, fmt.Errorf("start init: %w", startErr))
 	}
+	pid := cmd.Process.Pid
+	start, _ := procfs.StartTime(pid)
+
+	// init waits for its config, so its namespaces exist and nothing runs
+	// in them yet: the host wires up the network now.
+	var attachment *netpkg.Attachment
+	var netMounts []initproc.Mount
+	if c.Network == NetworkBridge {
+		var err error
+		attachment, netMounts, err = r.attachNetwork(c, pid, start)
+		if err != nil {
+			_ = cfgW.Close() // init reads EOF and exits
+			_ = cmd.Wait()
+			return nil, r.failStart(c, cg, fmt.Errorf("network: %w", err))
+		}
+	}
 
 	initCfg := initproc.Config{
 		ID: c.ID, Hostname: c.Hostname,
@@ -296,13 +324,14 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 			Work:  r.Containers.WorkPath(c.ID),
 		},
 		Args: c.Args, Env: c.Env, Cwd: c.Cwd, User: c.User,
-		NewNetwork:      c.Network == NetworkNone,
+		NewNetwork:      c.Network != NetworkHost,
 		CgroupNamespace: cg != nil,
 		ReadonlyRootfs:  c.Readonly,
-		Mounts:          c.Mounts,
-		Security:        c.Security,
-		UserNamespace:   c.UserNS.Enabled(),
-		RootfsMounted:   c.UserNS.Enabled(),
+		// The generated /etc files go first: a user's -v can override them.
+		Mounts:        append(netMounts, c.Mounts...),
+		Security:      c.Security,
+		UserNamespace: c.UserNS.Enabled(),
+		RootfsMounted: c.UserNS.Enabled(),
 	}
 	encErr := json.NewEncoder(cfgW).Encode(initCfg)
 	_ = cfgW.Close()
@@ -323,12 +352,11 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 		return nil, r.failStart(c, cg, fmt.Errorf("container init: %w", err))
 	}
 
-	pid := cmd.Process.Pid
-	start, _ := procfs.StartTime(pid)
 	st, err := r.Containers.UpdateState(c.ID, func(s *State) {
 		s.Status, s.Pid, s.PidStart, s.MonitorPid = Running, pid, start, os.Getpid()
 		s.StartedAt = time.Now().UTC()
 		s.Error = ""
+		s.Network = attachment
 	})
 	if err != nil {
 		_ = cmd.Process.Kill()
@@ -344,6 +372,7 @@ func (r *Runtime) failStart(c *Container, cg *cgroups.Cgroup, cause error) error
 	if cg != nil {
 		_ = cg.Destroy(5 * time.Second)
 	}
+	r.detachNetwork(c)
 	st, err := r.Containers.UpdateState(c.ID, func(s *State) {
 		s.Status, s.ExitCode, s.Error = Stopped, 127, cause.Error()
 		s.FinishedAt = time.Now().UTC()
@@ -373,9 +402,11 @@ func (r *Runtime) Wait(p *Process) (int, error) {
 		}
 		_ = p.cg.Destroy(10 * time.Second)
 	}
+	r.detachNetwork(p.c)
 	st, err := r.Containers.UpdateState(p.c.ID, func(s *State) {
 		s.Status, s.ExitCode, s.OOMKilled = Stopped, code, oom
 		s.FinishedAt = time.Now().UTC()
+		s.Network = nil
 	})
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return code, err
@@ -476,6 +507,11 @@ func (r *Runtime) settle(c *Container) error {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		cur, err := r.Containers.Load(c.ID)
+		if errors.Is(err, ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			// Its monitor recorded the exit and removed it (run -d --rm).
+			c.State.Status = Stopped
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -488,10 +524,12 @@ func (r *Runtime) settle(c *Container) error {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	r.detachNetwork(c)
 	st, err := r.Containers.UpdateState(c.ID, func(s *State) {
 		if s.Status == Running {
 			s.Status, s.ExitCode, s.FinishedAt = Stopped, 137, time.Now().UTC()
 			s.Error = "monitor exited before the container"
+			s.Network = nil
 		}
 	})
 	if err == nil {
@@ -531,6 +569,7 @@ func (r *Runtime) Remove(c *Container, force bool) error {
 			return err
 		}
 	}
+	r.detachNetwork(c)
 	// The overlay lives in the container's mount namespace and vanished with
 	// it; unmount defensively in case an older layout mounted it on the host.
 	_ = overlay.Unmount(r.Containers.RootfsPath(c.ID))

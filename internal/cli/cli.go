@@ -18,6 +18,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/cgroups"
 	"github.com/mananbatraa/mini-container-runtime/internal/container"
 	"github.com/mananbatraa/mini-container-runtime/internal/image"
+	"github.com/mananbatraa/mini-container-runtime/internal/network"
 	"github.com/mananbatraa/mini-container-runtime/internal/oci"
 	"github.com/mananbatraa/mini-container-runtime/internal/reference"
 	"github.com/mananbatraa/mini-container-runtime/internal/registry"
@@ -63,6 +64,8 @@ Commands:
   rm [-f] CONTAINER...  Remove containers
   logs CONTAINER        Print a detached container's output
   inspect CONTAINER     Print a container's config and state as JSON
+  network ls            Show the bridge network and its leases
+  network prune         Remove the bridge and its nftables table when unused
   version               Print the version
 
 Environment:
@@ -70,6 +73,9 @@ Environment:
   MCR_CGROUP_ROOT           cgroup2 mount (default: found in /proc/self/mountinfo)
   MCR_REGISTRY_MIRROR       registry host serving docker.io images (e.g. mirror.gcr.io)
   MCR_INSECURE_REGISTRIES   comma-separated hosts reached over plain HTTP
+  MCR_BRIDGE                bridge for --net bridge (default mcr0)
+  MCR_BRIDGE_SUBNET         its IPv4 subnet (default 10.88.0.0/16)
+  MCR_RUN_DIR               host-wide runtime state: leases, locks (default /run/mcr)
 
 Run 'mcr COMMAND -h' for a command's options.
 `
@@ -129,6 +135,8 @@ func Main(args []string, env Env) int {
 		err = a.logs(rest)
 	case "inspect":
 		err = a.inspect(rest)
+	case "network":
+		err = a.network(rest)
 	case "version":
 		_, _ = fmt.Fprintf(env.Stdout, "mcr %s\n", Version)
 	case container.ShimArg:
@@ -198,6 +206,11 @@ func (a *app) runtime() (*container.Runtime, error) {
 	rt := &container.Runtime{Images: imgs, Containers: cs}
 	if mgr, err := cgroups.NewManager(a.cgroupFS, "mcr"); err == nil {
 		rt.Cgroups = mgr
+	}
+	// A bad MCR_BRIDGE* setting only matters to bridge-mode containers,
+	// which report it (see networkManager).
+	if cfg, err := network.ConfigFromEnv(a.env.Getenv); err == nil {
+		rt.Network = network.NewManager(cfg)
 	}
 	return rt, nil
 }

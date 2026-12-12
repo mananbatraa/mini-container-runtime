@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
+	"github.com/mananbatraa/mini-container-runtime/internal/network"
 	"github.com/mananbatraa/mini-container-runtime/internal/oci"
 	rt "github.com/mananbatraa/mini-container-runtime/internal/registry/registrytest"
 )
@@ -131,10 +132,42 @@ func TestParseRun(t *testing.T) {
 	if err != nil || o.create.Entrypoint != nil || o.pull != "missing" {
 		t.Fatalf("defaults: %+v %v", o, err)
 	}
-	for _, bad := range [][]string{{}, {"-m", "lots", "img"}, {"--cpus", "-1", "img"}, {"-v", "rel:/c", "img"}, {"--pull", "sometimes", "img"}} {
+	o, err = a.parseRun([]string{"--net", "bridge", "-p", "8080:80", "-p", "127.0.0.1:5353:53/udp", "img"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPorts := []network.Port{
+		{HostPort: 8080, ContainerPort: 80, Proto: "tcp"},
+		{HostIP: "127.0.0.1", HostPort: 5353, ContainerPort: 53, Proto: "udp"},
+	}
+	if o.create.Network != "bridge" || !reflect.DeepEqual(o.create.Ports, wantPorts) {
+		t.Fatalf("ports: %+v", o.create)
+	}
+	for _, bad := range [][]string{{}, {"-m", "lots", "img"}, {"--cpus", "-1", "img"}, {"-v", "rel:/c", "img"}, {"--pull", "sometimes", "img"},
+		{"-p", "8080:80", "img"}, {"--net", "bridge", "-p", "80", "img"}} {
 		if _, err := a.parseRun(bad); err == nil {
 			t.Errorf("parseRun(%v) succeeded", bad)
 		}
+	}
+}
+
+func TestNetworkCommandErrors(t *testing.T) {
+	for _, args := range [][]string{{"network"}, {"network", "create"}} {
+		var stderr bytes.Buffer
+		code := Main(args, Env{Stdout: &bytes.Buffer{}, Stderr: &stderr, Getenv: func(string) string { return "" }})
+		if code != 2 {
+			t.Errorf("%v exited %d: %s", args, code, stderr.String())
+		}
+	}
+	var stderr bytes.Buffer
+	code := Main([]string{"network", "ls"}, Env{Stdout: &bytes.Buffer{}, Stderr: &stderr, Getenv: func(k string) string {
+		if k == "MCR_BRIDGE_SUBNET" {
+			return "10.1.2.3/16"
+		}
+		return ""
+	}})
+	if code != 125 || !strings.Contains(stderr.String(), "host bits set") {
+		t.Errorf("bad subnet: %d %s", code, stderr.String())
 	}
 }
 

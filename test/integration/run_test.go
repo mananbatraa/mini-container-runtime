@@ -221,10 +221,17 @@ type inspected struct {
 	Name          string `json:"name"`
 	DisplayStatus string `json:"displayStatus"`
 	State         struct {
-		Status    string `json:"status"`
-		Pid       int    `json:"pid"`
-		ExitCode  int    `json:"exitCode"`
-		OOMKilled bool   `json:"oomKilled"`
+		Status     string `json:"status"`
+		Pid        int    `json:"pid"`
+		MonitorPid int    `json:"monitorPid"`
+		ExitCode   int    `json:"exitCode"`
+		OOMKilled  bool   `json:"oomKilled"`
+		Network    *struct {
+			IP       string `json:"ip"`
+			Gateway  string `json:"gateway"`
+			MAC      string `json:"mac"`
+			HostVeth string `json:"hostVeth"`
+		} `json:"network"`
 	} `json:"state"`
 	Cgroup *struct {
 		MemoryMax   int64 `json:"memoryMax"`

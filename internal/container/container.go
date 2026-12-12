@@ -14,6 +14,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/cgroups"
 	"github.com/mananbatraa/mini-container-runtime/internal/digest"
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
+	"github.com/mananbatraa/mini-container-runtime/internal/network"
 	"github.com/mananbatraa/mini-container-runtime/internal/security"
 	"github.com/mananbatraa/mini-container-runtime/internal/userns"
 )
@@ -30,23 +31,26 @@ const (
 
 // Network modes.
 const (
-	NetworkNone = "none" // own network namespace with only loopback
-	NetworkHost = "host" // share the host's network namespace
+	NetworkNone   = "none"   // own network namespace with only loopback
+	NetworkHost   = "host"   // share the host's network namespace
+	NetworkBridge = "bridge" // own namespace with eth0 on the host bridge
 )
 
 // Config is fixed when the container is created.
 type Config struct {
-	ID        string            `json:"id"`
-	Name      string            `json:"name"`
-	Image     string            `json:"image"`   // reference as the user typed it
-	ImageID   digest.Digest     `json:"imageID"` // config digest
-	DiffIDs   []digest.Digest   `json:"diffIDs"` // layers in use, for image GC
-	Args      []string          `json:"args"`
-	Env       []string          `json:"env"`
-	Cwd       string            `json:"cwd"`
-	User      string            `json:"user,omitempty"`
-	Hostname  string            `json:"hostname"`
-	Network   string            `json:"network"`
+	ID       string          `json:"id"`
+	Name     string          `json:"name"`
+	Image    string          `json:"image"`   // reference as the user typed it
+	ImageID  digest.Digest   `json:"imageID"` // config digest
+	DiffIDs  []digest.Digest `json:"diffIDs"` // layers in use, for image GC
+	Args     []string        `json:"args"`
+	Env      []string        `json:"env"`
+	Cwd      string          `json:"cwd"`
+	User     string          `json:"user,omitempty"`
+	Hostname string          `json:"hostname"`
+	Network  string          `json:"network"`
+	// Ports are published from the host (bridge network only).
+	Ports     []network.Port    `json:"ports,omitempty"`
 	Resources cgroups.Resources `json:"resources"`
 	Mounts    []initproc.Mount  `json:"mounts,omitempty"`
 	Readonly  bool              `json:"readonlyRootfs,omitempty"`
@@ -70,6 +74,8 @@ type State struct {
 	StartedAt  time.Time `json:"startedAt,omitzero"`
 	FinishedAt time.Time `json:"finishedAt,omitzero"`
 	Error      string    `json:"error,omitempty"`
+	// Network is the container's place on the bridge while it runs.
+	Network *network.Attachment `json:"network,omitempty"`
 }
 
 // Container is a config plus its current state.
