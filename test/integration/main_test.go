@@ -51,6 +51,11 @@ func run(m *testing.M) int {
 		panic(err)
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
+	// Containers with a user namespace run as an unprivileged host uid
+	// that must be able to traverse down to their rootfs.
+	if err := os.Chmod(tmp, 0o711); err != nil {
+		panic(err)
+	}
 	mcrBin = filepath.Join(tmp, "mcr")
 	probe := filepath.Join(tmp, "probe")
 	for out, pkg := range map[string]string{mcrBin: "../../cmd/mcr", probe: "../probe"} {

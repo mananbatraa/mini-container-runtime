@@ -48,6 +48,14 @@ fi
 check "non-root user"             "uid=65534"       "$MCR" run --rm -u nobody busybox:1.37 id
 check "seccomp filter on"         "Seccomp:	2"       "$MCR" run --rm alpine:3.20 grep Seccomp: /proc/self/status
 check "privileged mount"          "ok"              "$MCR" run --rm --privileged alpine:3.20 sh -c 'mount -t tmpfs tmpfs /mnt && echo ok'
+check "userns maps root"          "65536"           "$MCR" run --rm --userns auto alpine:3.20 cat /proc/self/uid_map
+check "userns keeps image owners" "root:shadow"     "$MCR" run --rm --userns auto alpine:3.20 stat -c %U:%G /etc/shadow
+check "userns copy-up"            "ok"              "$MCR" run --rm --userns auto alpine:3.20 sh -c 'echo x >> /etc/motd && echo ok'
+check "userns no host root"       "denied"          "$MCR" run --rm --userns auto -v /etc:/hostetc alpine:3.20 touch /hostetc/mcr-smoke
+"$MCR" run -d --name smoke-uns --userns auto alpine:3.20 sleep 60 >/dev/null
+check "userns exec"               "uid=0(root)"     "$MCR" exec smoke-uns id
+check "userns exec same ns"       "same user:["     bash -c "a=\$(\"$MCR\" exec smoke-uns readlink /proc/1/ns/user); b=\$(\"$MCR\" exec smoke-uns readlink /proc/self/ns/user); [ \"\$a\" = \"\$b\" ] && echo same \$a"
+"$MCR" rm -f smoke-uns >/dev/null
 "$MCR" run -d --name smoke-bg alpine:3.20 sh -c 'echo hello-from-bg; sleep 60' >/dev/null
 sleep 1
 check "ps shows detached"         "smoke-bg"        "$MCR" ps

@@ -169,6 +169,15 @@ func main() {
 		b, err := os.ReadFile("/proc/self/cgroup")
 		check(err)
 		fmt.Print(string(b))
+	case "stat":
+		// Owner as the process sees it: "uid gid".
+		var st syscall.Stat_t
+		check(syscall.Lstat(arg(args, 0), &st))
+		fmt.Printf("%d %d\n", st.Uid, st.Gid)
+	case "readlink":
+		l, err := os.Readlink(arg(args, 0))
+		check(err)
+		fmt.Println(l)
 	case "ppid":
 		fmt.Println(os.Getppid())
 	default:
