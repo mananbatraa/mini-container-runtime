@@ -40,8 +40,9 @@ Handoff notes between build runs. Newest first.
   cgroup-limit skips as before; every userns test runs here). Unit tests for
   rawproc/userns/container/cli also pass as uid 65534. golangci-lint: 0 issues.
   Smoke 24/24 (cgroup checks skip locally).
-- CI on 817969b, all 4 jobs green: 189 test results pass as root (0 fail, 0 skip),
-  including all userns integration tests on Ubuntu 24.04; smoke 27/27.
+- CI on fc13987 (and 817969b before the fd fix), all 4 jobs green: 190 test
+  results pass as root (0 fail, 0 skip), including all userns integration tests
+  on Ubuntu 24.04; smoke 27/27.
 
 ### Next steps
 1. Bridge networking: `mcr0` bridge, veth pair, IPAM, NAT via nftables, `-p`
