@@ -61,6 +61,10 @@ Handoff notes between build runs. Newest first.
   before; this sandbox's controllers are on cgroup v1). golangci-lint
   v2.16: 0 issues. Smoke 37/37 (cgroup and egress checks skip locally: no
   v2 controllers, no direct internet).
+- CI on a2906ac, all 4 jobs green: 220 test results pass as root (0 fail,
+  0 skip) including every bridge integration test; smoke 41/41 including
+  egress from a bridge container to the internet. The first push (04b9b73)
+  failed on the hairpin bug above.
 
 ### Next steps
 1. Idmapped bind mounts (`-v src:dst:idmap`).
