@@ -2,6 +2,59 @@
 
 Handoff notes between build runs. Newest first.
 
+## Run 5: Dec 12 2026, 4:40 PM
+
+### Done
+- **Idmapped bind mounts** (`-v SRC:DST:idmap`, `ro,idmap`; options are a
+  comma list of ro/rw/idmap). Needs a user namespace (refused at create
+  otherwise). The host clones SRC with `open_tree(OPEN_TREE_CLONE|AT_RECURSIVE)`,
+  `mount_setattr` sets IDMAP (+RDONLY) and MS_PRIVATE recursively, and the
+  detached tree goes to init as an ExtraFile (fd 5+, `Mount.TreeFD` on the
+  init config only). init `move_mount`s it in order among the other mounts
+  and closes the fd before exec. Host uid 0 = container root; container uid
+  N writes as host uid N. Works under 0700 parents (the host opened the path).
+- **CI caught a propagation bug** in the first push: on a shared `/` the
+  moved clone lost its submount (it stayed a peer of the host's mounts).
+  Fixed by making the clone private; reproduced and verified locally with
+  `unshare -m --propagation shared`.
+- **`--init`**: init forks the command instead of exec'ing it and stays as
+  PID 1 (already confined, as the container's user): reaps all children,
+  forwards every signal but SIGCHLD/SIGURG, exits with the command's status
+  (128+sig if killed). init now starts with `GOMAXPROCS=1` (5 threads
+  instead of 8; also ~1 ms faster `run`).
+- **Bridge IPAM goes round** (next free address after `last-ip`, wrapping)
+  instead of lowest-free: the bridge c2c and userns+bridge tests failed
+  about 1 run in 5 locally with "connection refused" because a just-exited
+  container's namespace (torn down asynchronously, its veth still a bridge
+  port with the same IP and derived MAC) answered for the address handed
+  straight to the next container. Seen by listing `/sys/class/net/mcr0/brif`
+  right after a `--rm` exit. 15 repeated bridge/integration runs pass after.
+- Probe: `fds` (open fd targets) and `orphan` (leaves a grandchild to PID 1,
+  counts zombies).
+- `TestPidsLimitEnforced` was flaky in CI (probe needed 6 threads to start
+  under pids.max=5 on a 4-CPU runner); it now runs the probe with
+  `GOMAXPROCS=1`.
+- Smoke: +6 checks (idmap owners/write/ro, busybox sleep ignores SIGTERM as
+  PID 1 -> 137, `--init` forwards it -> 143, `--init` parent is pid 1).
+- README: intro, demo (idmap volume, `--init` stop timing), features rows,
+  usage, package rows, test coverage, 2 design decisions, benchmarks,
+  limitations.
+
+### Test status
+- Local (sandbox, root): `go test -race ./...` all packages pass: 228 test
+  results (178 top-level), 0 fail, 4 skips (the same cgroup-limit tests;
+  this sandbox's controllers are on cgroup v1). golangci-lint v2.16: 0
+  issues. Smoke 43/43 (cgroup and egress checks skip locally).
+- CI: c5f9ce9 failed (propagation bug, an exact fd-list check, flaky pids
+  test); fixes pushed in 24e1d73/b28bafe. See the CI section below for the
+  result on the final commit.
+
+### Next steps
+1. `-t` (pty) for run and exec, `mcr stats`, `mcr prune`.
+2. Networking extras: random host port for `-p CTR`, port ranges,
+   user-defined networks with container-name DNS, IPv6.
+3. Allow-list seccomp profile (Docker's default), or load a JSON profile.
+
 ## Run 4: Dec 12 2026, 10:40 AM
 
 ### Done

@@ -8,13 +8,15 @@ overlayfs root built from the image layers, `pivot_root` into it, and cgroup v2
 limits on memory, CPU and process count. Processes are confined like
 Docker's defaults (14 capabilities, a seccomp filter), `--userns auto` gives a
 container its own user namespace (root inside is an unprivileged uid on the
-host, with image layers shown through idmapped mounts), `mcr exec` joins a
+host, with image layers and `-v ...:idmap` volumes shown through idmapped
+mounts), `--init` puts a zombie-reaping, signal-forwarding PID 1 in front of
+the command, `mcr exec` joins a
 running container, user namespace included, and `--net bridge -p 8080:80`
 puts a container on a host bridge with NAT and published ports, configured
 over a netlink client written for this project. There's no Docker,
 containerd, runc or CNI plugin underneath. Everything from the registry
-protocol up to `execve` is in this repository, in about 9,200 lines of Go
-(plus 5,300 lines of tests), with no cgo. The only
+protocol up to `execve` is in this repository, in about 9,500 lines of Go
+(plus 5,600 lines of tests), with no cgo. The only
 dependencies outside the standard library are `golang.org/x/sys` and a zstd
 decoder.
 
@@ -53,6 +55,19 @@ $ ps -o uid,cmd -C sleep        # on the host, the container's root is uid 2^30
   UID CMD
 1073741824 sleep 600
 
+$ sudo mkdir /srv/data && echo hi | sudo tee /srv/data/hello >/dev/null
+$ sudo mcr run --rm --userns auto -v /srv/data:/data:idmap alpine:3.20 sh -c 'ls -ln /data; touch /data/new'
+-rw-r--r--    1 0        0                3 Dec 12 23:50 hello
+$ ls -ln /srv/data/new      # written by the remapped root, stored as host root: no chown needed
+-rw-r--r-- 1 0 0 0 Dec 12 23:50 /srv/data/new
+
+$ sudo mcr run -d --name sleepy busybox:1.37 sleep 600 >/dev/null
+$ time sudo mcr stop sleepy    # PID 1 has no SIGTERM handler: the kernel drops it, stop waits 10 s for SIGKILL
+real    0m10.04s
+$ sudo mcr run -d --name sleepy2 --init busybox:1.37 sleep 600 >/dev/null
+$ time sudo mcr stop sleepy2   # --init forwards SIGTERM to sleep, which dies at once (exit 143)
+real    0m0.03s
+
 $ sudo mcr run -d --rm --name web --net bridge -p 8080:80 busybox:1.37 httpd -f -p 80 -h /etc >/dev/null
 $ sudo mcr ps
 CONTAINER ID   IMAGE          COMMAND                    CREATED       STATUS   PID     MEMORY   PORTS                  NAMES
@@ -79,12 +94,13 @@ IP          CONTAINER ID   PID     HOST VETH         PORTS
 | Safe unpacking | `..`, absolute paths, symlink and hardlink tricks can't write outside the layer directory (symlinks are resolved with the layer as `/`). Whiteouts become overlayfs 0/0 char devices and `trusted.overlay.opaque` xattrs |
 | Namespaces | PID, mount, UTS, IPC, network (`--net none`, the default, gives a fresh namespace with loopback up; `--net bridge` adds `eth0` on the host bridge; `--net host` shares the host's), cgroup, and optionally user |
 | Bridge network | `--net bridge`: a `mcr0` bridge holding the subnet's gateway (`10.88.0.0/16` by default), a veth pair per container whose far end is created directly in the container's namespace as `eth0`, an address from a host-wide lease-based IPAM, a MAC derived from the address, a default route, and generated `/etc/hosts` and `/etc/resolv.conf`. Outbound traffic is masqueraded; `-p [IP:]HOST:CONTAINER[/tcp\|udp]` publishes ports through one nftables map lookup, reachable from other machines, from the host (`127.0.0.1` too) and from other containers. Works with `--userns auto`. `mcr network ls` shows leases, `mcr network prune` removes the bridge and table |
-| User namespaces | `--userns auto` maps the container's ids 0-65535 to a block of host ids no other container uses (starting at 2^30); `--uidmap`/`--gidmap CONTAINER:HOST:SIZE` set them by hand. Image layers are shown through **idmapped mounts**, so a file the image ships as root is owned by the container's root, while the layer on disk stays shared and untouched (no chown copies). Root inside has its capabilities only over the container's own namespaces and files: host files are `nobody` to it |
+| User namespaces | `--userns auto` maps the container's ids 0-65535 to a block of host ids no other container uses (starting at 2^30); `--uidmap`/`--gidmap CONTAINER:HOST:SIZE` set them by hand. Image layers are shown through **idmapped mounts**, so a file the image ships as root is owned by the container's root, while the layer on disk stays shared and untouched (no chown copies). Root inside has its capabilities only over the container's own namespaces and files: host files are `nobody` to it. `-v SRC:DST:idmap` (or `ro,idmap`) shares a host directory or file through the same mapping: host uid 0 is the container's root and container uid N writes as host uid N, without chowning anything |
 | Root filesystem | overlayfs (image layers read-only, a writable upper dir per container) mounted inside the container's own mount namespace, then `pivot_root(".", ".")`. `--read-only` and `-v host:ctr[:ro]` bind mounts are supported |
 | /proc, /dev, /sys | Fresh procfs, tmpfs `/dev` with the standard device nodes, private devpts, `/dev/shm`, read-only sysfs and cgroupfs. Docker's masked and read-only `/proc` paths are applied |
 | cgroups v2 | `-m`, `--cpus`, `--pids-limit` write `memory.max` (swap off), `cpu.max` and `pids.max`. The init process is born inside its cgroup via `clone3(CLONE_INTO_CGROUP)`, so it never runs unlimited. OOM kills are recorded and shown by `ps -a` |
 | Users | `-u name`, `-u uid:gid` and the image's `User` are resolved against the image's `/etc/passwd` and `/etc/group`, including supplementary groups |
 | Security | Docker's default capability bounding set (`CapBnd 00000000a80425fb`), `--cap-add`/`--cap-drop` (names or `ALL`), a seccomp-BPF filter compiled from scratch for amd64 and arm64 (no libseccomp), `--security-opt no-new-privileges`, `--security-opt seccomp=unconfined`, `--privileged` |
+| `--init` | init stays as PID 1, forks the command, reaps every zombie in the namespace (orphans of daemons and shells), forwards every signal to the command and exits with its status. Without it the kernel drops any signal the command has no handler for, so `mcr stop` waits for the SIGKILL |
 | exec | `mcr exec [-e] [-w] [-u] [-i] CONTAINER CMD` joins the container's user, IPC, UTS, net, cgroup, PID and mount namespaces from pure Go, starts inside its cgroup (so it counts against its limits) and gets the same capabilities and filter as init |
 | Lifecycle | `run` (foreground with signal forwarding, or `-d` under a monitor process), `ps`, `stop` (SIGTERM, then SIGKILL after `-t`), `kill`, `rm [-f]`, `logs`, `inspect`, `--rm` |
 | State | JSON config and state per container, written atomically under `flock`. A pid is only treated as alive if its `/proc/<pid>/stat` start time matches, which guards against pid reuse |
@@ -228,9 +244,9 @@ exit code 127.
 | `internal/image` | On-disk image store: pull, layer dedup, refs, removal with layer GC |
 | `internal/overlay` | overlayfs mount options and mount/unmount |
 | `internal/cgroups` | cgroup v2 limits, stats, kill and cleanup |
-| `internal/initproc` | Everything that runs inside the new namespaces before `execve`, and the `exec` helper |
+| `internal/initproc` | Everything that runs inside the new namespaces before `execve`, the `--init` supervisor, and the `exec` helper |
 | `internal/security` | Capability sets, the seccomp-BPF deny list and its compiler, applying both to every thread |
-| `internal/userns` | Id mappings (parse, validate like the kernel, translate), `--userns auto` block allocation, creating a user namespace and idmapped layer clones |
+| `internal/userns` | Id mappings (parse, validate like the kernel, translate), `--userns auto` block allocation, creating a user namespace, idmapped layer clones and idmapped bind-mount trees |
 | `internal/rawproc` | Raw `clone(2)` of the calling thread that runs a fixed list of syscalls (`setns`, become root, `dup3`) and `execveat`, or holds a namespace until killed |
 | `internal/container` | Container config/state store, start/wait/stop/remove, the detached-mode monitor |
 | `internal/netlink` | rtnetlink from the kernel ABI: attribute encoding, bridges, veth pairs into another namespace, addresses, routes, extended-ack errors, and sockets opened inside another network namespace |
@@ -253,7 +269,8 @@ mcr [--root DIR] COMMAND [ARGS...]
       --hostname NAME      --net none|bridge|host --entrypoint CMD
       -p [IP:]HOST:CTR[/tcp|udp] (repeatable, --net bridge)
       -m 256m              --cpus 0.5             --pids-limit 100
-      -v /host:/ctr[:ro]   --read-only            --pull missing|always|never
+      -v /host:/ctr[:ro|rw][,idmap]               --init
+      --read-only                      --pull missing|always|never
       --cap-add CAP|ALL    --cap-drop CAP|ALL     --privileged
       --security-opt seccomp=unconfined           --security-opt no-new-privileges
       --userns host|auto   --uidmap C:H:N         --gidmap C:H:N (default: as --uidmap)
@@ -308,9 +325,9 @@ make lint                       # golangci-lint v2
 
 | Suite | Runs as | What it covers |
 | --- | --- | --- |
-| Unit (`internal/...`) | any user, `-race` | Netlink attribute/message encoding and error decoding (plus bridge/veth/address/route round trips in a throwaway network namespace as root), `-p` parsing and conflicts, subnet validation, IPAM, the nftables script, `resolv.conf` filtering, stale-lease reclaim, reference parsing, auth challenges, registry client against `registrytest` (token flow, index platform selection, digest/size/diff ID mismatches, retries), hostile tar layers (`..`, absolute paths, symlink chains, hardlinks out of root), whiteouts in both modes, image store (layer sharing, concurrent pulls, tag moves, removal with layer GC), cgroup files against a fake hierarchy, user resolution, CLI flag parsing, capability resolution (Docker's default mask), every seccomp rule through a small BPF interpreter (foreign arch killed, x32, namespace clone flags, clone3 ENOSYS, capability-gated rules), the filter enforced by the real kernel in a child process, `PATH` lookup, id-map validation and auto-block allocation, rawproc (fd moves, step errors, holder, joining a user namespace that `setns` refuses to a Go process), an overlay over an idmapped layer (as root) |
-| Integration (`test/integration`) | root | The real binary against an in-process registry serving an image built around `test/probe`: PID 1, hostname, mount isolation, loopback-only network, `--net host`, layers and whiteouts, overlay copy-on-write isolation, env/workdir/user/entrypoint, `--read-only`, bind mounts, `/dev` and masked `/proc` paths, init error reporting, detached lifecycle, graceful stop, SIGKILL escalation, `rm -f` cleanup, `--rm`, unique names, `rmi`, cgroup namespace, cgroup limits, pids limit enforcement, OOM kill; user namespaces (maps, image owners through idmapped layers, the host's view of init and upper-dir files, disjoint auto blocks, exec in the same user namespace, remapped root denied on host-root files, explicit maps with `--read-only`, invalid combinations); capabilities/seccomp/no_new_privs read back from `/proc/self/status`, mount and unshare refused unless `SYS_ADMIN`, `--cap-drop`, `--privileged`; `exec` namespaces, env/cwd/user, exit codes, stdin, signal forwarding, dying with the container, cgroup membership and pids limit; bridge networking (eth0 address and derived MAC, `/etc/hosts` and `resolv.conf`, container to container without NAT, host to container, published ports on loopback/host address/from another container, address-specific mappings, port conflicts, ports freed on `rm`, egress masqueraded to a fake "internet" namespace, bridge + `--userns auto`, a crashed container's lease reclaimed) on a test bridge of its own |
-| Smoke (`scripts/smoke.sh`) | root | Real `alpine` and `busybox` images from Docker Hub, including `--userns auto` runs and exec, and bridge networking with `busybox httpd` behind published ports, `curl` from the host and egress to the internet (required in CI) (built with cgo, which caught a bug the static integration binary could not) |
+| Unit (`internal/...`) | any user, `-race` | Netlink attribute/message encoding and error decoding (plus bridge/veth/address/route round trips in a throwaway network namespace as root), `-p` parsing and conflicts, subnet validation, IPAM, the nftables script, `resolv.conf` filtering, stale-lease reclaim, reference parsing, auth challenges, registry client against `registrytest` (token flow, index platform selection, digest/size/diff ID mismatches, retries), hostile tar layers (`..`, absolute paths, symlink chains, hardlinks out of root), whiteouts in both modes, image store (layer sharing, concurrent pulls, tag moves, removal with layer GC), cgroup files against a fake hierarchy, user resolution, CLI flag parsing, capability resolution (Docker's default mask), every seccomp rule through a small BPF interpreter (foreign arch killed, x32, namespace clone flags, clone3 ENOSYS, capability-gated rules), the filter enforced by the real kernel in a child process, `PATH` lookup, id-map validation and auto-block allocation, rawproc (fd moves, step errors, holder, joining a user namespace that `setns` refuses to a Go process), an overlay over an idmapped layer and a recursive, private, optionally read-only idmapped tree (as root), the `--init` reaper's exit status and signal filter |
+| Integration (`test/integration`) | root | The real binary against an in-process registry serving an image built around `test/probe`: PID 1, hostname, mount isolation, loopback-only network, `--net host`, layers and whiteouts, overlay copy-on-write isolation, env/workdir/user/entrypoint, `--read-only`, bind mounts, `/dev` and masked `/proc` paths, init error reporting, detached lifecycle, graceful stop, SIGKILL escalation, `rm -f` cleanup, `--rm`, unique names, `rmi`, cgroup namespace, cgroup limits, pids limit enforcement, OOM kill; user namespaces (maps, image owners through idmapped layers, the host's view of init and upper-dir files, disjoint auto blocks, exec in the same user namespace, remapped root denied on host-root files, explicit maps with `--read-only`, invalid combinations, `-v ...:idmap` owners both ways, writes stored as host root, `ro,idmap`, a single file, the tree fd closed before exec, plain bind for contrast, idmap refused without a user namespace); `--init` (orphans reaped vs a zombie without it, command is PID 1's child, exit status, user and confinement, missing binary, SIGTERM forwarded on stop, init stays at ≤ 6 threads); capabilities/seccomp/no_new_privs read back from `/proc/self/status`, mount and unshare refused unless `SYS_ADMIN`, `--cap-drop`, `--privileged`; `exec` namespaces, env/cwd/user, exit codes, stdin, signal forwarding, dying with the container, cgroup membership and pids limit; bridge networking (eth0 address and derived MAC, `/etc/hosts` and `resolv.conf`, container to container without NAT, host to container, published ports on loopback/host address/from another container, address-specific mappings, port conflicts, ports freed on `rm`, egress masqueraded to a fake "internet" namespace, bridge + `--userns auto`, a crashed container's lease reclaimed) on a test bridge of its own |
+| Smoke (`scripts/smoke.sh`) | root | Real `alpine` and `busybox` images from Docker Hub, including `--userns auto` runs and exec, idmapped volumes, `--init` against `busybox sleep` (SIGTERM ignored as PID 1, forwarded under `--init`), and bridge networking with `busybox httpd` behind published ports, `curl` from the host and egress to the internet (required in CI) (built with cgo, which caught a bug the static integration binary could not) |
 
 CI runs the unit tests unprivileged, then **every** test as root on an
 Ubuntu 24.04 runner (cgroup v2) with `MCR_REQUIRE_INTEGRATION=1` and
@@ -397,6 +414,27 @@ instead of skipping, and the job also fails if any test reports `SKIP`.
   `nosuid`/`nodev`/`noexec`/atime flags read back with `statfs`, and `/dev`
   nodes are bind mounts of the host's because `mknod` needs host
   privileges.
+- **Idmapped volumes travel as detached trees.** For `-v SRC:DST:idmap`
+  the host clones SRC with `open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)`,
+  idmaps the clone and every submount below it through the container's
+  mapping with `mount_setattr` (read-only too for `ro`), and hands init the
+  fd. init attaches it with `move_mount` in its turn among the other
+  mounts, so `-v` order and nesting work as for plain binds, and closes the
+  fd before exec. Because the host opened the path, the remapped root never
+  walks it: a directory under a `0700` parent works. The clone is also made
+  `MS_PRIVATE`: CI (whose `/` is a shared mount) showed a clone that stayed
+  a peer of the host's mounts losing its submount once moved, and a peer
+  would let mounts propagate between host and container.
+- **`--init` is init staying put.** Rather than ship a second binary like
+  tini, the already running init forks the command instead of exec'ing it
+  and becomes the supervisor, already confined and switched to the
+  container's user. It subscribes to signals before the fork, gives
+  `SIGCHLD` a one-slot channel (each wake drains every exited child with
+  `WNOHANG`, so a dropped duplicate loses nothing), forwards everything but
+  `SIGCHLD` and `SIGURG` (the Go runtime's preemption signal), and exits
+  with the command's status, which ends the pid namespace. Each of its
+  threads is a pid under `pids.max`, so init starts with `GOMAXPROCS=1`:
+  5 threads instead of 8 on a 4-CPU host, and 1 ms faster to start.
 - **Joining a user namespace without cgo.** `setns(CLONE_NEWUSER)` fails
   with `EINVAL` in any multithreaded process. `internal/rawproc` clones the
   locked thread with raw `clone(2)` (all signals blocked) and the child runs
@@ -454,6 +492,14 @@ instead of skipping, and the job also fails if any test reports `SKIP`.
   the lease; the veth pair disappears with the container's namespace.
   Deleting it explicitly waited for an RCU grace period and made every
   bridge container 55 ms slower to exit (74 ms -> 20 ms per `run --rm`).
+- **Addresses go round, not lowest-first.** That namespace dies
+  asynchronously: for a moment after a container exits, its veth is still
+  a bridge port answering for its address and MAC (the same MAC, being
+  derived from the address). A container given the address at once had
+  its connections refused by the dying namespace about one test run in
+  five, so IPAM hands out the next free address after the last one it gave
+  (kept in `last-ip` under the run dir), as Docker does, and reuses an
+  address only after wrapping round the subnet.
 - **Hermetic integration tests.** The test image is built in memory around a
   static Go probe binary and served by `registrytest`, so the privileged
   suite needs no network and no distro image, and runs in about 3 seconds.
@@ -477,6 +523,8 @@ Measured on the development sandbox (Linux 6.18, 2 vCPU). Median and p95 over
 | `run --rm busybox true`, run 4 baseline | 16.3 ms | 18.1 ms |
 | `run --rm --net bridge busybox true` (lease, veth, netns config; ruleset cached) | 20.0 ms | 22.3 ms |
 | same, before leaving the veth to the kernel and caching the ruleset | 74.2 ms | 92.1 ms |
+| `run --rm busybox true`, run 5 baseline (40 runs; init with `GOMAXPROCS=1`) | 10.4 ms | 11.4 ms (p90) |
+| `run --rm --init busybox true` (supervisor forks the command, waits) | 11.7 ms | 12.1 ms (p90) |
 | host `/bin/true`, for reference | 1.3 ms | |
 | `pull python:3.13-slim` (4 layers, 127 MiB unpacked, via mirror.gcr.io) | 4.2 s | |
 
@@ -489,12 +537,13 @@ See [PROGRESS.md](PROGRESS.md). User namespaces are opt-in (`--userns auto`),
 as in Docker; without one, root in a container is uid 0 on the host with
 Docker's reduced capability set and syscall filter. `--userns` doesn't
 combine with `--net host` (the host's network namespace belongs to the host's
-user namespace), and bind mounts (`-v`) are not idmapped, so their files show
-as `nobody` unless the host ids fall in the container's range. The bridge
+user namespace), and bind mounts (`-v`) are only idmapped with `:idmap`;
+otherwise their files show as `nobody` unless the host ids fall in the
+container's range. The bridge
 network is IPv4 only, has one bridge per host (no user-defined networks or
 container DNS names), needs both ports in `-p` (no random host port, no
 ranges), and doesn't detect a host process already listening on a published
 port (Docker's userland proxy would). The other gaps are a pty for `-t` and
 an allow-list seccomp profile. `--pids-limit` counts threads, and a Go process (the probe,
-the exec helper) uses about five, so very small limits leave little room for
+the exec helper, the `--init` supervisor, which runs with `GOMAXPROCS=1`) uses about five, so very small limits leave little room for
 `exec`.
