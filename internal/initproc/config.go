@@ -43,6 +43,16 @@ type Mount struct {
 	Source   string `json:"source"`
 	Target   string `json:"target"`
 	ReadOnly bool   `json:"readOnly,omitempty"`
+	// IDMap shifts file ownership through the container's user namespace:
+	// a file the host stores as uid 0 shows as the container's root, and
+	// what the container's root writes is stored as uid 0. Needs a user
+	// namespace.
+	IDMap bool `json:"idmap,omitempty"`
+	// TreeFD is set only on the config sent to init, for IDMap mounts: the
+	// fd (inherited from the host) of a detached, already idmapped clone
+	// of Source that init moves into place with move_mount(2). A remapped
+	// root may not create idmapped mounts itself.
+	TreeFD int `json:"treeFD,omitempty"`
 }
 
 // File descriptors passed to init by the parent (ExtraFiles start at 3).

@@ -3,6 +3,7 @@
 package userns
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -125,5 +126,73 @@ func TestIDMappedOverlayShiftsOwnership(t *testing.T) {
 	b, _ := os.ReadFile("/proc/self/mountinfo")
 	if !strings.Contains(string(b), merged) {
 		t.Error("overlay not in mountinfo")
+	}
+}
+
+func TestIDMappedTreeShiftsSubmountsAndCanBeReadOnly(t *testing.T) {
+	requireRoot(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	sub := filepath.Join(src, "sub")
+	subSrc := filepath.Join(dir, "subsrc")
+	target := filepath.Join(dir, "target")
+	for _, d := range []string{src, sub, subSrc, target} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(subSrc, "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(filepath.Join(subSrc, "f"), 1000, 1000); err != nil {
+		t.Fatal(err)
+	}
+	// A submount below the source: the clone is recursive, and the idmap
+	// must reach it too.
+	if err := unix.Mount(subSrc, sub, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Unmount(sub, unix.MNT_DETACH) }()
+	ns, err := New(testMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ns.Close() }()
+
+	for _, readOnly := range []bool{false, true} {
+		fd, err := IDMappedTree(src, ns, readOnly)
+		if err != nil {
+			t.Skipf("idmapped mounts unavailable here: %v", err)
+		}
+		if err := unix.MoveMount(fd, "", unix.AT_FDCWD, target, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+			_ = unix.Close(fd)
+			t.Fatalf("move_mount: %v", err)
+		}
+		_ = unix.Close(fd)
+		var st unix.Stat_t
+		if err := unix.Stat(filepath.Join(target, "sub", "f"), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Uid != 3_001_000 || st.Gid != 3_101_000 {
+			t.Errorf("readOnly=%v: file in submount shows as %d:%d, want 3001000:3101000", readOnly, st.Uid, st.Gid)
+		}
+		err = os.WriteFile(filepath.Join(target, "new"), []byte("x"), 0o644)
+		if readOnly && !errors.Is(err, unix.EROFS) {
+			t.Errorf("write to read-only tree: %v", err)
+		}
+		if !readOnly {
+			// Host root (us) isn't in the mapping, so it may not create
+			// files through the idmapped mount: the kernel can't store an
+			// owner for it (EOVERFLOW).
+			if !errors.Is(err, unix.EOVERFLOW) {
+				t.Errorf("write as an unmapped user: %v", err)
+			}
+		}
+		if err := unix.Unmount(target, unix.MNT_DETACH); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := IDMappedTree(filepath.Join(dir, "missing"), ns, false); err == nil {
+		t.Error("IDMappedTree of a missing path succeeded")
 	}
 }

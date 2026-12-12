@@ -126,6 +126,8 @@ func TestCreateValidation(t *testing.T) {
 		"bad name":          {Image: testImage, Name: "no spaces"},
 		"relative cwd":      {Image: testImage, Cwd: "rel"},
 		"relative mount":    {Image: testImage, Mounts: []initprocMount{{Source: "rel", Target: "/x"}}},
+		"idmap w/o userns":  {Image: testImage, Mounts: []initprocMount{{Source: "/a", Target: "/x", IDMap: true}}},
+		"preset tree fd":    {Image: testImage, UserNSAuto: true, Mounts: []initprocMount{{Source: "/a", Target: "/x", IDMap: true, TreeFD: 5}}},
 		"limits w/o cgroup": {Image: testImage, Resources: cgroups.Resources{PidsMax: 5}},
 		"tiny memory":       {Image: testImage, Resources: cgroups.Resources{MemoryMax: 1024}},
 		"ports w/o bridge":  {Image: testImage, Ports: []netpkg.Port{{HostPort: 80, ContainerPort: 80, Proto: "tcp"}}},

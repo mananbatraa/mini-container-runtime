@@ -101,3 +101,29 @@ func IDMappedClone(dir string, ns *Namespace) (int, error) {
 	}
 	return fd, nil
 }
+
+// IDMappedTree returns a detached clone of the file or directory tree at
+// path (submounts included) whose ownership is shifted through ns, for a
+// bind mount: the container's root reads and writes files the host stores
+// as uid 0, and container uid N is host uid N on disk, so a host
+// directory can be shared with a remapped container without chowning it.
+// The result is an fd for move_mount(2); readOnly also makes the clone
+// read-only.
+func IDMappedTree(path string, ns *Namespace, readOnly bool) (int, error) {
+	fd, err := unix.OpenTree(unix.AT_FDCWD, path, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_RECURSIVE)
+	if err != nil {
+		return -1, fmt.Errorf("open_tree %s: %w", path, err)
+	}
+	attr := unix.MountAttr{Attr_set: unix.MOUNT_ATTR_IDMAP, Userns_fd: uint64(ns.FD())}
+	if readOnly {
+		attr.Attr_set |= unix.MOUNT_ATTR_RDONLY
+	}
+	if err := unix.MountSetattr(fd, "", unix.AT_EMPTY_PATH|unix.AT_RECURSIVE, &attr); err != nil {
+		_ = unix.Close(fd)
+		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
+			return -1, fmt.Errorf("idmapped mount of %s: %w (needs Linux 5.19+ and a filesystem that supports idmapped mounts, such as ext4, xfs, btrfs or tmpfs 6.3+, for it and every mount below it)", path, err)
+		}
+		return -1, fmt.Errorf("idmapped mount of %s: %w", path, err)
+	}
+	return fd, nil
+}

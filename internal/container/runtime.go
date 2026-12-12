@@ -109,6 +109,14 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 		if !strings.HasPrefix(m.Source, "/") || !strings.HasPrefix(m.Target, "/") {
 			return nil, fmt.Errorf("bind mount %s:%s: both paths must be absolute", m.Source, m.Target)
 		}
+		if m.IDMap && !o.UserNSAuto && !o.UserNS.Enabled() {
+			// Without a user namespace the container's ids are the host's:
+			// there is nothing to shift.
+			return nil, fmt.Errorf("bind mount %s:%s: idmap needs a user namespace (--userns auto or --uidmap)", m.Source, m.Target)
+		}
+		if m.TreeFD != 0 {
+			return nil, fmt.Errorf("bind mount %s:%s: tree fds are set at start", m.Source, m.Target)
+		}
 	}
 	id := NewID()
 	name := o.Name
@@ -250,8 +258,17 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 		initPath = "/proc/self/exe"
 	}
 	rootfs := r.Containers.RootfsPath(c.ID)
+	mounts := c.Mounts
+	var trees []*os.File
+	defer func() {
+		for _, f := range trees {
+			_ = f.Close()
+		}
+	}()
 	if c.UserNS.Enabled() {
-		if err := r.mountShiftedRootfs(c); err != nil {
+		var err error
+		trees, mounts, err = r.prepareShiftedMounts(c)
+		if err != nil {
 			return nil, r.failStart(c, cg, fmt.Errorf("root filesystem: %w", err))
 		}
 		// init's mount namespace is a copy of ours taken at clone; once it
@@ -273,7 +290,8 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 	cmd := exec.Command(initPath, InitArg)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdio.In, stdio.Out, stdio.Err
 	cmd.Env = []string{}
-	cmd.ExtraFiles = []*os.File{cfgR, errW} // fds 3 and 4
+	// fds 3 and 4, then the idmapped bind mount trees (TreeFD says which).
+	cmd.ExtraFiles = append([]*os.File{cfgR, errW}, trees...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: cloneFlags(c, cg != nil)}
 	if c.UserNS.Enabled() {
 		setUserNS(cmd.SysProcAttr, c.UserNS)
@@ -328,7 +346,7 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 		CgroupNamespace: cg != nil,
 		ReadonlyRootfs:  c.Readonly,
 		// The generated /etc files go first: a user's -v can override them.
-		Mounts:        append(netMounts, c.Mounts...),
+		Mounts:        append(netMounts, mounts...),
 		Security:      c.Security,
 		UserNamespace: c.UserNS.Enabled(),
 		RootfsMounted: c.UserNS.Enabled(),

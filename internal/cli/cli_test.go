@@ -173,9 +173,12 @@ func TestNetworkCommandErrors(t *testing.T) {
 
 func TestParseVolume(t *testing.T) {
 	ok := map[string]initproc.Mount{
-		"/a:/b":    {Source: "/a", Target: "/b"},
-		"/a:/b:rw": {Source: "/a", Target: "/b"},
-		"/a:/b:ro": {Source: "/a", Target: "/b", ReadOnly: true},
+		"/a:/b":          {Source: "/a", Target: "/b"},
+		"/a:/b:rw":       {Source: "/a", Target: "/b"},
+		"/a:/b:ro":       {Source: "/a", Target: "/b", ReadOnly: true},
+		"/a:/b:idmap":    {Source: "/a", Target: "/b", IDMap: true},
+		"/a:/b:ro,idmap": {Source: "/a", Target: "/b", ReadOnly: true, IDMap: true},
+		"/a:/b:idmap,rw": {Source: "/a", Target: "/b", IDMap: true},
 	}
 	for in, want := range ok {
 		got, err := ParseVolume(in)
@@ -183,7 +186,7 @@ func TestParseVolume(t *testing.T) {
 			t.Errorf("ParseVolume(%q) = %+v, %v", in, got, err)
 		}
 	}
-	for _, bad := range []string{"/a", "/a:/b:xx", "a:/b", "/a:b", "/a:/b:ro:x"} {
+	for _, bad := range []string{"/a", "/a:/b:xx", "a:/b", "/a:b", "/a:/b:ro:x", "/a:/b:ro,rw", "/a:/b:idmap,idmap", "/a:/b:", "/a:/b:ro,"} {
 		if _, err := ParseVolume(bad); err == nil {
 			t.Errorf("ParseVolume(%q) succeeded", bad)
 		}

@@ -240,20 +240,32 @@ func ParseUserNS(mode string, uidMaps, gidMaps []string) (userns.Config, bool, e
 	return c, false, nil
 }
 
-// ParseVolume parses "-v /host:/container[:ro|rw]".
+// ParseVolume parses "-v /host:/container[:OPTIONS]", where OPTIONS is a
+// comma list of ro, rw and idmap.
 func ParseVolume(v string) (initproc.Mount, error) {
 	parts := strings.Split(v, ":")
 	if len(parts) < 2 || len(parts) > 3 {
-		return initproc.Mount{}, fmt.Errorf("invalid volume %q: want HOST:CONTAINER[:ro]", v)
+		return initproc.Mount{}, fmt.Errorf("invalid volume %q: want HOST:CONTAINER[:ro|rw][,idmap]", v)
 	}
 	m := initproc.Mount{Source: parts[0], Target: parts[1]}
 	if len(parts) == 3 {
-		switch parts[2] {
-		case "ro":
-			m.ReadOnly = true
-		case "rw":
-		default:
-			return initproc.Mount{}, fmt.Errorf("invalid volume mode %q in %q", parts[2], v)
+		var mode, idmap int
+		for _, opt := range strings.Split(parts[2], ",") {
+			switch opt {
+			case "ro":
+				m.ReadOnly = true
+				mode++
+			case "rw":
+				mode++
+			case "idmap":
+				m.IDMap = true
+				idmap++
+			default:
+				return initproc.Mount{}, fmt.Errorf("invalid volume option %q in %q: want ro, rw or idmap", opt, v)
+			}
+		}
+		if mode > 1 || idmap > 1 {
+			return initproc.Mount{}, fmt.Errorf("invalid volume %q: repeated or conflicting options", v)
 		}
 	}
 	if !strings.HasPrefix(m.Source, "/") || !strings.HasPrefix(m.Target, "/") {

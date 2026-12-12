@@ -211,3 +211,95 @@ func TestUserNamespaceErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestUserNamespaceIDMappedVolume(t *testing.T) {
+	requireRoot(t)
+	dir := t.TempDir()
+	writeOwned := func(name string, uid int) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(p, uid, uid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeOwned("rootfile", 0)
+	writeOwned("userfile", 1000)
+	userns := []string{"--userns", "auto"}
+	vol := append(append([]string{}, userns...), "-v", dir+":/data:idmap")
+
+	// Host owners show unchanged inside, though the container's ids are
+	// remapped: host uid 0 is the container's root, host 1000 its 1000.
+	if got := mustProbe(t, vol, "stat", "/data/rootfile"); got != "0 0" {
+		t.Errorf("rootfile owner = %q, want 0 0", got)
+	}
+	if got := mustProbe(t, vol, "stat", "/data/userfile"); got != "1000 1000" {
+		t.Errorf("userfile owner = %q, want 1000 1000", got)
+	}
+	if got := mustProbe(t, vol, "stat", "/data"); got != "0 0" {
+		t.Errorf("/data owner = %q", got)
+	}
+	// What the container's root writes is stored as host root, so the
+	// directory never needs chowning to the container's range.
+	if got := mustProbe(t, vol, "write", "/data/created", "x"); got != "written" {
+		t.Fatalf("write = %q", got)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(dir, "created"), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Uid != 0 || st.Gid != 0 {
+		t.Errorf("created on host as %d:%d, want 0:0", st.Uid, st.Gid)
+	}
+	// The host's tree fd is closed before the command runs.
+	if got := mustProbe(t, vol, "ls", "/proc/self/fd"); got != "0 1 2 3" {
+		t.Errorf("open fds in the container: %q", got)
+	}
+
+	// So far the directory's ancestors were 0700 (t.TempDir): the host
+	// clones the tree, so the remapped root never walks the host path.
+	// A plain bind is resolved by init, which needs search permission.
+	if err := os.Chmod(filepath.Dir(dir), 0o711); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The same directory without idmap: host root is unmapped (nobody)
+	// and the remapped root may not write to it.
+	plain := append(append([]string{}, userns...), "-v", dir+":/data")
+	if got := mustProbe(t, plain, "stat", "/data/rootfile"); got != "65534 65534" {
+		t.Errorf("plain rootfile owner = %q", got)
+	}
+	if r := runProbe(t, plain, "write", "/data/denied", "x"); r.code == 0 || !strings.Contains(r.stderr, "permission denied") {
+		t.Errorf("plain write: %+v", r)
+	}
+
+	// ro,idmap: shifted and read-only.
+	ro := append(append([]string{}, userns...), "-v", dir+":/data:ro,idmap")
+	if got := mustProbe(t, ro, "stat", "/data/rootfile"); got != "0 0" {
+		t.Errorf("ro rootfile owner = %q", got)
+	}
+	if r := runProbe(t, ro, "write", "/data/x", "x"); r.code == 0 || !strings.Contains(r.stderr, "read-only file system") {
+		t.Errorf("ro write: %+v", r)
+	}
+
+	// A single file, onto a path the image doesn't have, next to a plain
+	// mount and with explicit mappings.
+	explicit := []string{"--uidmap", "0:2120000000:2000", "--gidmap", "0:2120000000:2000",
+		"-v", dir + ":/plain:ro", "-v", filepath.Join(dir, "userfile") + ":/etc/app.conf:idmap"}
+	if got := mustProbe(t, explicit, "stat", "/etc/app.conf"); got != "1000 1000" {
+		t.Errorf("file mount owner = %q", got)
+	}
+	if got := mustProbe(t, explicit, "cat", "/etc/app.conf"); got != "userfile" {
+		t.Errorf("file mount content = %q", got)
+	}
+
+	// idmap needs a user namespace.
+	r := runProbe(t, []string{"-v", dir + ":/data:idmap"}, "echo")
+	if r.code == 0 || !strings.Contains(r.stderr, "idmap needs a user namespace") {
+		t.Errorf("idmap without userns: %+v", r)
+	}
+}

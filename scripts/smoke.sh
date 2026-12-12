@@ -53,6 +53,12 @@ check "userns maps root"          "65536"           "$MCR" run --rm --userns aut
 check "userns keeps image owners" "root:shadow"     "$MCR" run --rm --userns auto alpine:3.20 stat -c %U:%G /etc/shadow
 check "userns copy-up"            "ok"              "$MCR" run --rm --userns auto alpine:3.20 sh -c 'echo x >> /etc/motd && echo ok'
 check "userns no host root"       "denied"          "$MCR" run --rm --userns auto -v /etc:/hostetc alpine:3.20 touch /hostetc/mcr-smoke
+IDMAP_DIR=$(mktemp -d /tmp/mcr-smoke-idmap.XXXXXX)
+echo hi > "$IDMAP_DIR/hello" && chown 1000:1000 "$IDMAP_DIR/hello"
+check "idmap volume owners"       "0:0 1000:1000"   "$MCR" run --rm --userns auto -v "$IDMAP_DIR:/data:idmap" alpine:3.20 sh -c 'echo $(stat -c %u:%g /data /data/hello)'
+check "idmap volume write"        "host:0:0"        bash -c "\"$MCR\" run --rm --userns auto -v \"$IDMAP_DIR:/data:idmap\" alpine:3.20 touch /data/new && stat -c host:%u:%g \"$IDMAP_DIR/new\""
+check "idmap volume ro"           "Read-only"       "$MCR" run --rm --userns auto -v "$IDMAP_DIR:/data:ro,idmap" alpine:3.20 touch /data/x
+rm -rf "$IDMAP_DIR"
 "$MCR" run -d --name smoke-uns --userns auto alpine:3.20 sleep 60 >/dev/null
 check "userns exec"               "uid=0(root)"     "$MCR" exec smoke-uns id
 check "userns exec same ns"       "same user:["     bash -c "a=\$(\"$MCR\" exec smoke-uns readlink /proc/1/ns/user); b=\$(\"$MCR\" exec smoke-uns readlink /proc/self/ns/user); [ \"\$a\" = \"\$b\" ] && echo same \$a"

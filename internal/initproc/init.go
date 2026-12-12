@@ -166,7 +166,12 @@ func setupMounts(cfg *Config) error {
 // bindMount binds a host path into the container. The target is resolved
 // inside the rootfs so an image's symlinks cannot redirect it to the host.
 func bindMount(root string, m Mount) error {
-	fi, err := os.Stat(m.Source)
+	if m.TreeFD > 0 {
+		// Close the inherited tree fd whatever happens, or the container's
+		// command would inherit a handle on a host directory.
+		defer func() { _ = unix.Close(m.TreeFD) }()
+	}
+	isDir, err := sourceIsDir(m)
 	if err != nil {
 		return err
 	}
@@ -174,7 +179,7 @@ func bindMount(root string, m Mount) error {
 	if err != nil {
 		return err
 	}
-	if fi.IsDir() {
+	if isDir {
 		err = os.MkdirAll(target, 0o755)
 	} else {
 		if err = os.MkdirAll(filepath.Dir(target), 0o755); err == nil {
@@ -187,6 +192,14 @@ func bindMount(root string, m Mount) error {
 	if err != nil {
 		return err
 	}
+	if m.TreeFD > 0 {
+		// The host made the idmapped clone (read-only already if asked);
+		// attaching it is all that is left.
+		return unix.MoveMount(m.TreeFD, "", unix.AT_FDCWD, target, unix.MOVE_MOUNT_F_EMPTY_PATH)
+	}
+	if m.IDMap {
+		return errors.New("idmapped mount without a tree from the host")
+	}
 	if err := unix.Mount(m.Source, target, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 		return err
 	}
@@ -194,6 +207,24 @@ func bindMount(root string, m Mount) error {
 		return remountReadonly(target, 0)
 	}
 	return nil
+}
+
+// sourceIsDir reports whether a bind mount's source is a directory. For
+// an idmapped mount the tree fd is asked: the host path may not be
+// reachable by the remapped root at all.
+func sourceIsDir(m Mount) (bool, error) {
+	if m.TreeFD > 0 {
+		var st unix.Stat_t
+		if err := unix.Fstat(m.TreeFD, &st); err != nil {
+			return false, err
+		}
+		return st.Mode&unix.S_IFMT == unix.S_IFDIR, nil
+	}
+	fi, err := os.Stat(m.Source)
+	if err != nil {
+		return false, err
+	}
+	return fi.IsDir(), nil
 }
 
 // remountReadonly makes the bind mount at target read-only, keeping its
