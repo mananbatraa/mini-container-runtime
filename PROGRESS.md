@@ -2,6 +2,49 @@
 
 Handoff notes between build runs. Newest first.
 
+## Run 6: Dec 12 2026, 10:40 PM (final run of the slot)
+
+### Done
+- **`mcr stats [--interval D] [--json] [CONTAINER...]`**: samples every
+  container's cgroup twice over one window (default 500 ms) and prints
+  CPU % (100 = one CPU), memory usage / `memory.max`, pids / `pids.max` and
+  OOM kills. A controller that isn't enabled shows `-` instead of 0.
+  `ComputeStats` is pure (counter going backwards, zero window, unlimited
+  memory all tested). In CI a busy loop under `--cpus 0.5` reads 50.00 %.
+- **`mcr prune [-a]`**: removes stopped containers (never `created` ones,
+  which may be starting); `-a` then removes images no remaining container
+  was created from, through `rmi`'s layer GC.
+- **Bug fix in `rmi`**: an ID prefix such as `3f2a9c` also parses as a
+  reference (`docker.io/library/3f2a9c:latest`), so removing a multi-tag
+  image by ID "untagged" a reference it never had and silently did
+  nothing. It now untags only a reference the image really has; an ID
+  removes the image with all its tags. New test failed before the fix.
+- **README drift test** (`TestReadmeDocumentsTheCLI`): every command in
+  `mcr --help`, every flag each command's `-h` lists and every `MCR_*`
+  variable must be in the README's Usage section. It found `version` and
+  run's `--platform` undocumented (fixed).
+- Probe `spin` mode; integration tests for stats (CPU near 50 % under
+  `--cpus 0.5`, limits, table and JSON) and prune (only stopped containers,
+  image in use kept); smoke +3 checks and prints the capped spinner's stats
+  to the CI log (that output is the README demo).
+- README: intro, demo (stats from CI, prune from the sandbox), features
+  row, usage, test coverage, line counts, limitations.
+
+### Test status
+- Local (sandbox, root): `go test -race ./...` all packages pass: 237 test
+  results, 0 fail, 5 skips (the cgroup-limit tests, now including
+  `TestStatsReportsCgroupUsage`; this sandbox's controllers are on cgroup
+  v1). golangci-lint v2.16: 0 issues. Smoke 44/44 (cgroup and egress
+  checks skip locally).
+- CI on a736acd, all 4 jobs green: 237 test results pass as root (0 fail,
+  0 skip), smoke 50/50.
+
+### Next steps (if the project is picked up again)
+1. `-t` (pty) for run and exec; streaming `stats`.
+2. Networking extras: random host port for `-p CTR`, port ranges,
+   user-defined networks with container-name DNS, IPv6.
+3. Allow-list seccomp profile (Docker's default), or load a JSON profile.
+
 ## Run 5: Dec 12 2026, 4:40 PM
 
 ### Done

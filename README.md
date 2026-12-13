@@ -85,12 +85,12 @@ bridge mcr0  subnet 10.88.0.0/16  gateway 10.88.0.1  nftables table ip mcr_mcr0
 IP          CONTAINER ID   PID     HOST VETH         PORTS
 10.88.0.2   70371865ecd0   29890   mcr70371865ecd0   0.0.0.0:8080->80/tcp
 
-$ sudo mcr run -d --name spin --cpus 0.5 -m 64m --pids-limit 20 busybox:1.37 sh -c 'while :; do :; done' >/dev/null
-$ sudo mcr stats              # one 500 ms sample of every running container; --json for scripts
+$ sudo mcr rm -f web >/dev/null
+$ sudo mcr run -d --name spin --cpus 0.5 -m 64m --pids-limit 30 busybox:1.37 sh -c 'while :; do :; done' >/dev/null
+$ sudo mcr stats --interval 1s   # one sample of every running container; --json for scripts
 CONTAINER ID   NAME   CPU %    MEM USAGE / LIMIT      MEM %   PIDS     OOM KILLS
-5c0e7d14a9b2   spin   49.93%   188.0 KiB / 64.0 MiB   0.29%   1 / 20   0
-70371865ecd0   web    0.00%    232.0 KiB / unlimited  -       1        0
-$ sudo mcr rm -f spin web >/dev/null; sudo mcr run --name once busybox:1.37 true
+7644ff9666fb   spin   50.00%   936.0 KiB / 64.0 MiB   1.43%   1 / 30   0
+$ sudo mcr rm -f spin >/dev/null; sudo mcr run --name once busybox:1.37 true
 $ sudo mcr prune -a           # stopped containers, then images no container uses
 Deleted container: 7cd66e03320e once
 Deleted image: 30ecbe150909 docker.io/library/busybox:1.37
