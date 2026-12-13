@@ -19,6 +19,7 @@ import (
 	"github.com/mananbatraa/mini-container-runtime/internal/image"
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
 	"github.com/mananbatraa/mini-container-runtime/internal/network"
+	"github.com/mananbatraa/mini-container-runtime/internal/pty"
 	"github.com/mananbatraa/mini-container-runtime/internal/security"
 	"github.com/mananbatraa/mini-container-runtime/internal/units"
 	"github.com/mananbatraa/mini-container-runtime/internal/userns"
@@ -50,6 +51,8 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 	)
 	fs.StringVar(&o.create.Name, "name", "", "container name")
 	fs.BoolVar(&o.detach, "d", false, "run in the background and print the container ID")
+	fs.BoolVar(&o.create.Tty, "t", false, "allocate a pseudo-terminal for the command (stdout and stderr merge; not with -d)")
+	fs.Bool("i", true, "keep stdin attached (always on in the foreground; accepted so -it works)")
 	fs.Var(&env, "e", "set an environment variable KEY=VALUE (repeatable)")
 	fs.StringVar(&o.create.Cwd, "w", "", "working directory inside the container")
 	fs.StringVar(&o.create.User, "u", "", "user[:group] to run as (name or id)")
@@ -73,8 +76,11 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 	fs.StringVar(&usernsMode, "userns", "", "user namespace: host (default) or auto (a free block of 65536 host ids)")
 	fs.Var(&uidMaps, "uidmap", "map container uids to host uids, CONTAINER:HOST:SIZE (repeatable)")
 	fs.Var(&gidMaps, "gidmap", "map container gids to host gids, CONTAINER:HOST:SIZE (repeatable; default: as --uidmap)")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(expandShortFlags(fs, args)); err != nil {
 		return nil, parseError(err)
+	}
+	if o.create.Tty && o.detach {
+		return nil, usageError{errors.New("-t needs a foreground run: a detached container's output goes to its log, and mcr has no attach")}
 	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "entrypoint" {
@@ -323,6 +329,10 @@ func (a *app) run(args []string) (int, error) {
 		}
 		return 0, codeError{err, exitInitError}
 	}
+	var session *pty.Session
+	if p.Console != nil {
+		session = pty.Attach(p.Console, a.env.Stdin, a.env.Stdout)
+	}
 	// Forward termination signals to the container's init.
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2)
@@ -338,6 +348,11 @@ func (a *app) run(args []string) (int, error) {
 		}
 	}()
 	code, werr := rt.Wait(p)
+	if session != nil {
+		// The terminal's last output may still be in flight; it ends with
+		// the container's pid namespace.
+		session.Close(2 * time.Second)
+	}
 	close(done)
 	signal.Stop(sigs)
 	if c.AutoRemove {
@@ -362,7 +377,8 @@ func (a *app) exec(args []string) (int, error) {
 	fs.StringVar(&o.Cwd, "w", "", "working directory (default: the container's)")
 	fs.StringVar(&o.User, "u", "", "user[:group] (default: the container's)")
 	fs.BoolVar(&interactive, "i", false, "keep stdin attached")
-	if err := fs.Parse(args); err != nil {
+	fs.BoolVar(&o.Tty, "t", false, "allocate a pseudo-terminal for the command (stdout and stderr merge)")
+	if err := fs.Parse(expandShortFlags(fs, args)); err != nil {
 		return 0, parseError(err)
 	}
 	if fs.NArg() < 2 {
@@ -393,6 +409,10 @@ func (a *app) exec(args []string) (int, error) {
 	if err != nil {
 		return 0, codeError{err, exitInitError}
 	}
+	var session *pty.Session
+	if p.Console != nil {
+		session = pty.Attach(p.Console, stdio.In, a.env.Stdout)
+	}
 	done := make(chan struct{})
 	go func() {
 		for {
@@ -405,6 +425,9 @@ func (a *app) exec(args []string) (int, error) {
 		}
 	}()
 	code, err := p.Wait()
+	if session != nil {
+		session.Close(2 * time.Second)
+	}
 	close(done)
 	return code, err
 }

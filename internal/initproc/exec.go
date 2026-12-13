@@ -34,6 +34,10 @@ type ExecConfig struct {
 	// UserNamespace is true when the container has its own user namespace,
 	// which a multithreaded process cannot join (see joinWithFork).
 	UserNamespace bool `json:"userNamespace,omitempty"`
+	// Tty is set when the helper's stdin, stdout and stderr are the slave
+	// of a terminal from the container's devpts (mcr exec -t): the command
+	// gets a new session with it as its controlling terminal.
+	Tty bool `json:"tty,omitempty"`
 	// Joined is set for the second helper that joinWithFork starts already
 	// inside every namespace.
 	Joined bool `json:"joined,omitempty"`
@@ -157,6 +161,13 @@ func startExec() (*os.Process, error) {
 	if err != nil {
 		return nil, step("exec", err)
 	}
+	if cfg.Tty {
+		// Give the terminal to the user the command runs as, as init does
+		// for run -t (the host opened it, so the host's root owns it).
+		if err := unix.Fchown(0, id.UID, id.GID); err != nil {
+			return nil, step("terminal", fmt.Errorf("chown pty: %w", err))
+		}
+	}
 	if err := security.Apply(cfg.Security); err != nil {
 		return nil, step("security", err)
 	}
@@ -169,6 +180,9 @@ func startExec() (*os.Process, error) {
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		SysProcAttr: &syscall.SysProcAttr{
 			Credential: &syscall.Credential{Uid: uint32(id.UID), Gid: uint32(id.GID), Groups: groups},
+			Setsid:     cfg.Tty,
+			Setctty:    cfg.Tty,
+			Ctty:       0, // the child's stdin
 			// No Pdeathsig: Go's child kills itself when getppid() differs
 			// from the forking pid, and across a pid namespace it is 0.
 		},

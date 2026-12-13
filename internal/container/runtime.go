@@ -20,6 +20,7 @@ import (
 	netpkg "github.com/mananbatraa/mini-container-runtime/internal/network"
 	"github.com/mananbatraa/mini-container-runtime/internal/overlay"
 	"github.com/mananbatraa/mini-container-runtime/internal/procfs"
+	"github.com/mananbatraa/mini-container-runtime/internal/pty"
 	"github.com/mananbatraa/mini-container-runtime/internal/security"
 	"github.com/mananbatraa/mini-container-runtime/internal/userns"
 )
@@ -58,6 +59,7 @@ type CreateOptions struct {
 	Readonly   bool
 	Init       bool
 	AutoRemove bool
+	Tty        bool
 	Security   security.Profile
 	// UserNS gives the container its own user namespace with these
 	// mappings; with UserNSAuto a free 65536-id block is picked instead.
@@ -153,7 +155,7 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 		DiffIDs: o.Image.DiffIDs, Args: args, Env: MergeEnv(o.Image.Config.Env, o.Env),
 		Cwd: cwd, User: user, Hostname: hostname, Network: network, Ports: o.Ports,
 		Resources: o.Resources, Mounts: o.Mounts, Readonly: o.Readonly, Init: o.Init,
-		AutoRemove: o.AutoRemove, Security: o.Security, UserNS: o.UserNS,
+		AutoRemove: o.AutoRemove, Tty: o.Tty, Security: o.Security, UserNS: o.UserNS,
 		CreatedAt: time.Now().UTC(),
 	}
 	if !o.UserNSAuto {
@@ -220,6 +222,9 @@ type Process struct {
 	cmd *exec.Cmd
 	cg  *cgroups.Cgroup
 	c   *Container
+	// Console is the master of the container's terminal (Tty only); the
+	// caller relays it and closes it.
+	Console *os.File
 }
 
 // Pid is the container's init pid as seen from the host.
@@ -295,6 +300,24 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 	cmd.Env = []string{"GOMAXPROCS=1"}
 	// fds 3 and 4, then the idmapped bind mount trees (TreeFD says which).
 	cmd.ExtraFiles = append([]*os.File{cfgR, errW}, trees...)
+	consoleFD := 0
+	var consoleSock, initConsole *os.File
+	if c.Tty {
+		// init sends the terminal's master back over this socket.
+		consoleSock, initConsole, err = consoleSocket()
+		if err != nil {
+			_ = cfgR.Close()
+			_ = cfgW.Close()
+			_ = errW.Close()
+			return nil, r.failStart(c, cg, fmt.Errorf("console socket: %w", err))
+		}
+		defer func() { _ = consoleSock.Close() }()
+		defer func() { _ = initConsole.Close() }()
+		consoleFD = 3 + len(cmd.ExtraFiles)
+		cmd.ExtraFiles = append(cmd.ExtraFiles, initConsole)
+		// The terminal is the command's only stdio.
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: cloneFlags(c, cg != nil)}
 	if c.UserNS.Enabled() {
 		setUserNS(cmd.SysProcAttr, c.UserNS)
@@ -315,6 +338,11 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 	startErr := cmd.Start()
 	_ = cfgR.Close()
 	_ = errW.Close()
+	if initConsole != nil {
+		// Only init holds it now: if init ends without sending a terminal,
+		// our receive sees end of file instead of waiting.
+		_ = initConsole.Close()
+	}
 	if startErr != nil {
 		_ = cfgW.Close()
 		return nil, r.failStart(c, cg, fmt.Errorf("start init: %w", startErr))
@@ -354,6 +382,7 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 		Security:      c.Security,
 		UserNamespace: c.UserNS.Enabled(),
 		RootfsMounted: c.UserNS.Enabled(),
+		ConsoleFD:     consoleFD,
 	}
 	encErr := json.NewEncoder(cfgW).Encode(initCfg)
 	_ = cfgW.Close()
@@ -374,6 +403,15 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 		return nil, r.failStart(c, cg, fmt.Errorf("container init: %w", err))
 	}
 
+	var console *os.File
+	if consoleSock != nil {
+		// init sent the master before exec'ing, so it is already queued.
+		if console, err = receiveConsole(consoleSock); err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return nil, r.failStart(c, cg, fmt.Errorf("terminal: %w", err))
+		}
+	}
 	st, err := r.Containers.UpdateState(c.ID, func(s *State) {
 		s.Status, s.Pid, s.PidStart, s.MonitorPid = Running, pid, start, os.Getpid()
 		s.StartedAt = time.Now().UTC()
@@ -381,12 +419,50 @@ func (r *Runtime) Start(c *Container, stdio Stdio) (*Process, error) {
 		s.Network = attachment
 	})
 	if err != nil {
+		if console != nil {
+			_ = console.Close()
+		}
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return nil, r.failStart(c, cg, err)
 	}
 	c.State = st
-	return &Process{cmd: cmd, cg: cg, c: c}, nil
+	return &Process{cmd: cmd, cg: cg, c: c, Console: console}, nil
+}
+
+// consoleSocket returns a connected pair of unix sockets: ours, and the
+// one init inherits.
+func consoleSocket() (ours, theirs *os.File, err error) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	return os.NewFile(uintptr(fds[0]), "console"), os.NewFile(uintptr(fds[1]), "console-init"), nil
+}
+
+// receiveConsole reads the master init sent. A timeout guards against an
+// init that exec'd without sending one.
+func receiveConsole(sock *os.File) (*os.File, error) {
+	rc, err := sock.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	fd := -1
+	var recvErr error
+	err = rc.Control(func(s uintptr) {
+		tv := unix.Timeval{Sec: 5}
+		if recvErr = unix.SetsockoptTimeval(int(s), unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); recvErr != nil {
+			return
+		}
+		fd, recvErr = pty.RecvFD(int(s))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if recvErr != nil {
+		return nil, recvErr
+	}
+	return pty.NewMaster(fd)
 }
 
 // failStart records a failed start and cleans up.

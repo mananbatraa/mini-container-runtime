@@ -23,7 +23,11 @@ import (
 // It runs confined and as the container's user, like the command would
 // have: everything was applied to init already. On success it never
 // returns.
-func superviseChild(path string, args, env []string) error {
+//
+// With tty the command gets a new session with fd 0 (the terminal init
+// set up) as its controlling terminal, so it, not init, is the terminal's
+// foreground process group.
+func superviseChild(path string, args, env []string, tty bool) error {
 	// Subscribe before the fork so no signal or child exit is missed.
 	// SIGCHLD gets its own one-slot channel: a wake-up that finds the slot
 	// full is redundant, because each wake drains every exited child.
@@ -34,6 +38,7 @@ func superviseChild(path string, args, env []string) error {
 	pid, err := syscall.ForkExec(path, args, &syscall.ProcAttr{
 		Env:   env,
 		Files: []uintptr{0, 1, 2},
+		Sys:   &syscall.SysProcAttr{Setsid: tty, Setctty: tty, Ctty: 0},
 	})
 	if err != nil {
 		return step("exec", fmt.Errorf("%s: %w", args[0], err))

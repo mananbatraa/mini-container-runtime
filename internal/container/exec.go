@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
+	"github.com/mananbatraa/mini-container-runtime/internal/pty"
 )
 
 // ExecArg is the hidden subcommand for the exec helper.
@@ -25,11 +26,17 @@ type ExecOptions struct {
 	Env  []string // added to / overriding the container's
 	Cwd  string
 	User string
+	// Tty runs the command on a new terminal from the container's devpts;
+	// ExecProcess.Console is its master.
+	Tty bool
 }
 
 // ExecProcess is a command started in a container.
 type ExecProcess struct {
 	cmd *exec.Cmd
+	// Console is the master of the command's terminal (Tty only); the
+	// caller relays it and closes it.
+	Console *os.File
 }
 
 // Pid is the exec helper's pid (it forwards signals to the command).
@@ -56,6 +63,7 @@ func ExecConfig(c *Container, o ExecOptions) (initproc.ExecConfig, error) {
 		Args: o.Args, Env: MergeEnv(c.Env, o.Env), Cwd: cwd, User: user,
 		Hostname: c.Hostname, Security: c.Security,
 		UserNamespace: c.UserNS.Enabled(),
+		Tty:           o.Tty,
 	}, nil
 }
 
@@ -89,6 +97,26 @@ func (r *Runtime) Exec(c *Container, o ExecOptions, stdio Stdio) (*ExecProcess, 
 
 	cmd := exec.Command(initPath, ExecArg)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdio.In, stdio.Out, stdio.Err
+	var console *os.File
+	if o.Tty {
+		var slave *os.File
+		if console, slave, err = openExecTerminal(c); err != nil {
+			_ = cfgR.Close()
+			_ = cfgW.Close()
+			_ = errW.Close()
+			return nil, err
+		}
+		// The helper's copy is all the command needs; ours goes once it
+		// has started, so the master reads EIO when the command is done.
+		defer func() { _ = slave.Close() }()
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	}
+	fail := func(err error) (*ExecProcess, error) {
+		if console != nil {
+			_ = console.Close()
+		}
+		return nil, err
+	}
 	cmd.Env = []string{}
 	cmd.ExtraFiles = []*os.File{cfgR, errW} // fds 3 and 4
 	// Like docker exec, the command is not tied to the CLI's lifetime: it
@@ -102,7 +130,7 @@ func (r *Runtime) Exec(c *Container, o ExecOptions, stdio Stdio) (*ExecProcess, 
 				_ = cfgR.Close()
 				_ = cfgW.Close()
 				_ = errW.Close()
-				return nil, fmt.Errorf("open cgroup: %w", err)
+				return fail(fmt.Errorf("open cgroup: %w", err))
 			}
 			defer func() { _ = unix.Close(fd) }()
 			cmd.SysProcAttr.UseCgroupFD = true
@@ -114,7 +142,7 @@ func (r *Runtime) Exec(c *Container, o ExecOptions, stdio Stdio) (*ExecProcess, 
 	_ = errW.Close()
 	if startErr != nil {
 		_ = cfgW.Close()
-		return nil, fmt.Errorf("start exec helper: %w", startErr)
+		return fail(fmt.Errorf("start exec helper: %w", startErr))
 	}
 	encErr := json.NewEncoder(cfgW).Encode(cfg)
 	_ = cfgW.Close()
@@ -131,9 +159,35 @@ func (r *Runtime) Exec(c *Container, o ExecOptions, stdio Stdio) (*ExecProcess, 
 				err = errors.New(strings.TrimSpace(string(msg)))
 			}
 		}
-		return nil, err
+		return fail(err)
 	}
-	return &ExecProcess{cmd: cmd}, nil
+	return &ExecProcess{cmd: cmd, Console: console}, nil
+}
+
+// openExecTerminal allocates a terminal for exec -t from the running
+// container's own devpts, reached through its init's root.
+func openExecTerminal(c *Container) (master, slave *os.File, err error) {
+	master, err = pty.OpenInRoot(fmt.Sprintf("/proc/%d/root", c.State.Pid))
+	if err != nil {
+		return nil, nil, fmt.Errorf("terminal: %w", err)
+	}
+	slave, err = pty.Peer(master)
+	if err != nil {
+		_ = master.Close()
+		return nil, nil, fmt.Errorf("terminal: %w", err)
+	}
+	if c.UserNS.Enabled() {
+		// Owned by an id the container's user namespace maps (its root),
+		// the helper inside it may hand the terminal on to the command's
+		// user; owned by the host's root it could not.
+		uid, gid := c.UserNS.Root()
+		if err := slave.Chown(int(uid), int(gid)); err != nil {
+			_ = master.Close()
+			_ = slave.Close()
+			return nil, nil, fmt.Errorf("terminal: chown pty: %w", err)
+		}
+	}
+	return master, slave, nil
 }
 
 // Wait returns the command's exit code (128+N for signal N).

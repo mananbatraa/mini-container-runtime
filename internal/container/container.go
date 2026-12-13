@@ -64,6 +64,9 @@ type Config struct {
 	CreatedAt time.Time     `json:"createdAt"`
 	// AutoRemove deletes the container when it exits (run --rm).
 	AutoRemove bool `json:"autoRemove,omitempty"`
+	// Tty gives the command a terminal from the container's devpts as its
+	// stdin, stdout, stderr and controlling terminal (run -t).
+	Tty bool `json:"tty,omitempty"`
 }
 
 // State changes over the container's life.

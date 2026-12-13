@@ -39,6 +39,11 @@ type Config struct {
 	// RootfsMounted is true when the host already mounted the overlay at
 	// Rootfs (it does for user namespaces, with idmapped layers).
 	RootfsMounted bool `json:"rootfsMounted,omitempty"`
+	// ConsoleFD, when not 0, is a unix socket inherited from the host: init
+	// allocates a terminal from the container's devpts, makes its slave the
+	// command's stdin, stdout, stderr and controlling terminal, and sends
+	// the master back over the socket (mcr run -t).
+	ConsoleFD int `json:"consoleFD,omitempty"`
 }
 
 // Mount is a bind mount from the host into the container.

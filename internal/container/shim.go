@@ -17,6 +17,10 @@ const ShimArg = "__shim"
 // so the container's) go to the container log. It returns once the
 // container is running or failed to start.
 func (r *Runtime) StartDetached(c *Container, self string, shimArgs []string) error {
+	if c.Tty {
+		// Nothing would hold the terminal's master: mcr has no attach.
+		return fmt.Errorf("container %s has a terminal (-t), which needs a foreground run", c.Name)
+	}
 	logf, err := os.OpenFile(r.Containers.LogPath(c.ID), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err

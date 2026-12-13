@@ -14,6 +14,7 @@ import (
 
 	"github.com/mananbatraa/mini-container-runtime/internal/archive"
 	"github.com/mananbatraa/mini-container-runtime/internal/netutil"
+	"github.com/mananbatraa/mini-container-runtime/internal/pty"
 	"github.com/mananbatraa/mini-container-runtime/internal/security"
 )
 
@@ -347,6 +348,14 @@ func execProcess(cfg *Config) error {
 	if err != nil {
 		return step("resolve user", err)
 	}
+	if cfg.ConsoleFD != 0 {
+		// With --init the command, not init, leads the terminal's session:
+		// Ctrl-C then signals the command once instead of init and the
+		// command both.
+		if err := setupConsole(cfg.ConsoleFD, id, !cfg.Init); err != nil {
+			return step("terminal", err)
+		}
+	}
 	env := withDefaults(cfg.Env, id.Home, cfg.Hostname)
 	os.Clearenv()
 	for _, kv := range env {
@@ -389,10 +398,55 @@ func execProcess(cfg *Config) error {
 		return step("setuid", err)
 	}
 	if cfg.Init {
-		return superviseChild(path, cfg.Args, env)
+		return superviseChild(path, cfg.Args, env, cfg.ConsoleFD != 0)
 	}
 	if err := unix.Exec(path, cfg.Args, env); err != nil {
 		return step("exec", fmt.Errorf("%s: %w", cfg.Args[0], err))
+	}
+	return nil
+}
+
+// setupConsole allocates the container's terminal from its own devpts
+// (mounted at /dev/pts; /dev/ptmx links to its multiplexer), gives the
+// slave to the container's user, makes it fds 0-2, and sends the master to
+// the host over sock. With controlling, init starts a new session with the
+// slave as its controlling terminal, which the command inherits by exec.
+func setupConsole(sock int, id Identity, controlling bool) error {
+	defer func() { _ = unix.Close(sock) }()
+	master, err := pty.OpenMasterFD("/dev/ptmx")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(master) }()
+	slave, err := pty.PeerFD(master)
+	if err != nil {
+		return err
+	}
+	// The command may run as another user; it must be able to reopen its
+	// terminal (/dev/tty, /proc/self/fd/0) and change its mode.
+	if err := unix.Fchown(slave, id.UID, id.GID); err != nil {
+		_ = unix.Close(slave)
+		return fmt.Errorf("chown pty: %w", err)
+	}
+	for fd := 0; fd <= 2; fd++ {
+		if err := unix.Dup3(slave, fd, 0); err != nil {
+			_ = unix.Close(slave)
+			return fmt.Errorf("dup pty: %w", err)
+		}
+	}
+	if slave > 2 {
+		_ = unix.Close(slave)
+	}
+	if controlling {
+		if _, err := unix.Setsid(); err != nil {
+			return fmt.Errorf("setsid: %w", err)
+		}
+		if err := unix.IoctlSetInt(0, unix.TIOCSCTTY, 0); err != nil {
+			return fmt.Errorf("set controlling terminal: %w", err)
+		}
+	}
+	if err := pty.SendFD(sock, master); err != nil {
+		return fmt.Errorf("send pty: %w", err)
 	}
 	return nil
 }

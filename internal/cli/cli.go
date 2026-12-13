@@ -199,6 +199,54 @@ func (a *app) flagSet(name, args string) *flag.FlagSet {
 	return fs
 }
 
+// expandShortFlags splits grouped single-letter boolean flags, so that
+// `-it` or `-dt` mean `-i -t` and `-d -t` as in Docker (the flag package
+// reads `-it` as one flag named "it"). Only arguments before the first
+// non-flag (the image or container) are touched, a group is split only if
+// every letter is a boolean flag of fs, and the value of a flag that takes
+// one is skipped.
+func expandShortFlags(fs *flag.FlagSet, args []string) []string {
+	isBool := func(name string) bool {
+		f := fs.Lookup(name)
+		if f == nil {
+			return false
+		}
+		b, ok := f.Value.(interface{ IsBoolFlag() bool })
+		return ok && b.IsBoolFlag()
+	}
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || len(arg) < 2 || arg[0] != '-' || arg == "-" {
+			return append(out, args[i:]...)
+		}
+		name := strings.TrimLeft(arg, "-")
+		if strings.Contains(name, "=") || fs.Lookup(name) != nil {
+			out = append(out, arg)
+			if !strings.Contains(name, "=") && !isBool(name) && i+1 < len(args) {
+				i++
+				out = append(out, args[i]) // the flag's value
+			}
+			continue
+		}
+		group := strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(name) > 1
+		for _, r := range name {
+			if !isBool(string(r)) {
+				group = false
+				break
+			}
+		}
+		if !group {
+			out = append(out, arg) // let Parse report it
+			continue
+		}
+		for _, r := range name {
+			out = append(out, "-"+string(r))
+		}
+	}
+	return out
+}
+
 func (a *app) imageStore() (*image.Store, error) { return image.Open(a.root) }
 
 func (a *app) runtime() (*container.Runtime, error) {

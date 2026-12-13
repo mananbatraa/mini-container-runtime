@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"flag"
 	"reflect"
 	"strings"
 	"syscall"
@@ -428,5 +429,54 @@ func TestUnusedImages(t *testing.T) {
 	got := UnusedImages([]*image.Image{a, b}, []*container.Container{{Config: container.Config{ImageID: "sha256:bb"}}})
 	if len(got) != 1 || got[0] != a {
 		t.Fatalf("unused = %v", got)
+	}
+}
+
+func TestParseRunTerminal(t *testing.T) {
+	a := &app{env: Env{Stderr: &bytes.Buffer{}, Getenv: func(string) string { return "" }}}
+	for _, args := range [][]string{{"-t", "img"}, {"-it", "img"}, {"-ti", "img"}, {"-i", "-t", "img"}, {"--rm", "-it", "-e", "A=1", "img", "sh"}} {
+		o, err := a.parseRun(args)
+		if err != nil || !o.create.Tty || o.detach {
+			t.Errorf("parseRun(%v) = %+v, %v; want a foreground terminal", args, o, err)
+		}
+	}
+	if o, err := a.parseRun([]string{"img", "sh", "-it"}); err != nil || o.create.Tty ||
+		!reflect.DeepEqual(o.create.Cmd, []string{"sh", "-it"}) {
+		t.Errorf("-it after the image belongs to the command: %+v, %v", o, err)
+	}
+	for _, args := range [][]string{{"-t", "-d", "img"}, {"-dit", "img"}, {"-dt", "img"}} {
+		_, err := a.parseRun(args)
+		if err == nil || !strings.Contains(err.Error(), "-t needs a foreground run") {
+			t.Errorf("parseRun(%v) err = %v, want -t refused with -d", args, err)
+		}
+	}
+}
+
+func TestExpandShortFlags(t *testing.T) {
+	fs := flag.NewFlagSet("x", flag.ContinueOnError)
+	fs.Bool("i", false, "")
+	fs.Bool("t", false, "")
+	fs.Bool("d", false, "")
+	fs.Bool("rm", false, "")
+	fs.String("e", "", "")
+	fs.String("u", "", "")
+	for _, tc := range []struct{ in, want []string }{
+		{[]string{"-it", "img"}, []string{"-i", "-t", "img"}},
+		{[]string{"-dit", "img", "-it"}, []string{"-d", "-i", "-t", "img", "-it"}},
+		// A value that looks like a group stays a value.
+		{[]string{"-e", "-it", "-ti", "img"}, []string{"-e", "-it", "-t", "-i", "img"}},
+		{[]string{"-u", "app", "-it", "c"}, []string{"-u", "app", "-i", "-t", "c"}},
+		// Defined multi-letter flags, --double dashes and k=v stay whole.
+		{[]string{"-rm", "--it", "-e=x", "img"}, []string{"-rm", "--it", "-e=x", "img"}},
+		// A group with a letter that is not a boolean flag is left for
+		// Parse to reject.
+		{[]string{"-iu", "img"}, []string{"-iu", "img"}},
+		{[]string{"--", "-it"}, []string{"--", "-it"}},
+		{[]string{"-", "-it"}, []string{"-", "-it"}},
+		{nil, []string{}},
+	} {
+		if got := expandShortFlags(fs, tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("expandShortFlags(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

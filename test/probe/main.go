@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 func main() {
@@ -159,6 +160,26 @@ func main() {
 			keep = append(keep, b)
 		}
 		fmt.Printf("allocated %d MiB\n", len(keep))
+	case "tty":
+		// Facts about the terminal on stdin, one key=value per line.
+		ttyFacts()
+	case "tty-int":
+		// Wait for a SIGINT, which a terminal sends its foreground process
+		// group when it reads Ctrl-C.
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGINT)
+		fmt.Println("ready")
+		select {
+		case <-ch:
+			fmt.Println("got INT")
+		case <-time.After(20 * time.Second):
+			fail("no SIGINT")
+		}
+	case "readline":
+		var line string
+		_, err := fmt.Scanln(&line)
+		check(err)
+		fmt.Println("got " + line)
 	case "trap":
 		// Report SIGTERM and exit cleanly, to test graceful stop.
 		ch := make(chan os.Signal, 1)
@@ -260,6 +281,38 @@ func main() {
 
 // report prints "ok" or the errno's name, and always exits 0, so tests can
 // tell a refused syscall from a probe failure.
+func ttyFacts() {
+	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, 0, syscall.TCGETS, uintptr(unsafe.Pointer(&syscall.Termios{})))
+	fmt.Printf("isatty=%t\n", e == 0)
+	name, err := os.Readlink("/proc/self/fd/0")
+	check(err)
+	fmt.Printf("name=%s\n", name)
+	var st syscall.Stat_t
+	exists := syscall.Stat(name, &st) == nil
+	fmt.Printf("exists=%t\n", exists)
+	if exists {
+		fmt.Printf("owner=%d\n", st.Uid)
+	}
+	out1, _ := os.Readlink("/proc/self/fd/1")
+	out2, _ := os.Readlink("/proc/self/fd/2")
+	fmt.Printf("stdio-same=%t\n", out1 == name && out2 == name)
+	f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	fmt.Printf("ctty=%t\n", err == nil)
+	if err == nil {
+		_ = f.Close()
+	}
+	sid, _, _ := syscall.RawSyscall(syscall.SYS_GETSID, 0, 0, 0)
+	fmt.Printf("leader=%t\n", int(sid) == os.Getpid())
+	var fg int32
+	_, _, e = syscall.Syscall(syscall.SYS_IOCTL, 0, syscall.TIOCGPGRP, uintptr(unsafe.Pointer(&fg)))
+	fmt.Printf("foreground=%t\n", e == 0 && int(fg) == syscall.Getpgrp())
+	var ws [4]uint16
+	_, _, e = syscall.Syscall(syscall.SYS_IOCTL, 0, syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&ws)))
+	if e == 0 {
+		fmt.Printf("size=%dx%d\n", ws[0], ws[1])
+	}
+}
+
 func report(err error) {
 	if err == nil {
 		fmt.Println("ok")
