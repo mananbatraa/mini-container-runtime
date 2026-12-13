@@ -72,6 +72,12 @@ exit_code() { "$MCR" inspect "$1" | tr -d ' \n' | grep -o '"exitCode":[0-9]*'; }
 check "pid 1 ignores SIGTERM"     '"exitCode":137'  bash -c "\"$MCR\" stop -t 1 smoke-noinit >/dev/null; $(declare -f exit_code); MCR=\"$MCR\" exit_code smoke-noinit"
 check "--init forwards SIGTERM"   '"exitCode":143'  bash -c "\"$MCR\" stop -t 10 smoke-init >/dev/null; $(declare -f exit_code); MCR=\"$MCR\" exit_code smoke-init"
 check "--init parent is pid 1"    "ppid=1"          "$MCR" run --rm --init busybox:1.37 sh -c 'echo ppid=$PPID'
+check "run -t terminal"           "/dev/pts/0"      "$MCR" run --rm -t busybox:1.37 tty
+check "run -t merges stderr"      "on-the-tty"      bash -c "\"$MCR\" run --rm -t busybox:1.37 sh -c 'echo on-the-tty >&2' 2>/dev/null"
+check "run -it shell exit code"   "code=4"          bash -c "printf 'exit 4\\n' | \"$MCR\" run --rm -it busybox:1.37 sh >/dev/null; echo code=\$?"
+"$MCR" run -d --name smoke-tty --userns auto busybox:1.37 sleep 60 >/dev/null
+check "exec -t userns terminal"   "/dev/pts/0"      "$MCR" exec -t smoke-tty tty
+"$MCR" rm -f smoke-tty >/dev/null
 "$MCR" run -d --name smoke-uns --userns auto alpine:3.20 sleep 60 >/dev/null
 check "userns exec"               "uid=0(root)"     "$MCR" exec smoke-uns id
 check "userns exec same ns"       "same user:["     bash -c "a=\$(\"$MCR\" exec smoke-uns readlink /proc/1/ns/user); b=\$(\"$MCR\" exec smoke-uns readlink /proc/self/ns/user); [ \"\$a\" = \"\$b\" ] && echo same \$a"

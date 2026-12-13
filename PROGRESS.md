@@ -2,6 +2,56 @@
 
 Handoff notes between build runs. Newest first.
 
+## Improvement run: Dec 13 2026, 3:20 AM
+
+### Done
+- **Terminals: `run -t` and `exec -t`** (and `-it`, `-ti`, `-dit` style
+  grouped flags through `expandShortFlags`; `run -i` is accepted, stdin is
+  always attached in the foreground). New package `internal/pty`.
+  - The pty comes from the container's own devpts (`newinstance`), like
+    runc: `tty` prints `/dev/pts/0`, which exists inside, and the slave is
+    owned by the command's user, also under `--userns auto`.
+  - run: init opens `/dev/ptmx` after `pivot_root`, fchowns the slave,
+    dup3s it onto 0-2, `setsid` + `TIOCSCTTY`, and sends the master to the
+    host over a `SOCK_SEQPACKET` socketpair (`SCM_RIGHTS`, fd after the
+    idmap tree fds, `Config.ConsoleFD`). With `--init` the forked command
+    leads the session instead (`Setsid/Setctty`), so Ctrl-C signals it once.
+    The host receives with a 5 s `SO_RCVTIMEO` and closes its copy of
+    init's end right after start, so an init that dies reads as EOF.
+  - exec: the host opens `/proc/<pid>/root` + `dev/pts/ptmx` with
+    `openat2(RESOLVE_IN_ROOT|RESOLVE_NO_MAGICLINKS, O_NONBLOCK)`, requires
+    `fstatfs` = devpts, gets the slave with `TIOCGPTPEER`, chowns it to the
+    container's root under a user namespace, and the helper fchowns it to
+    the command's user and starts the command with `Setsid/Setctty`.
+  - Host relay (`pty.Session`): caller's terminal raw for the session and
+    restored after, window size copied now and on `SIGWINCH`, output
+    copied until `EIO`, 2 s drain cap. Master is non-blocking (Go poller).
+  - `-dt` is refused (no attach); `StartDetached` refuses a tty container.
+- Probe modes `tty` (isatty, name, exists, owner, stdio-same, ctty,
+  leader, foreground, size), `tty-int`, `readline`.
+- Tests: `internal/pty` unit tests (peer, openat2 refusing a file, a FIFO
+  without blocking and symlinks out of the root, fd passing and EOF, raw
+  mode/restore, size, relay drain and timeout, SIGWINCH mirroring with a
+  second pty as the caller's terminal), `-it` parsing and expansion,
+  integration `TestRunTerminal`, `TestRunTerminalExitCodeAndErrors`,
+  `TestRunTerminalInput` (Ctrl-C as SIGINT with and without `--init`,
+  echoed line), `TestExecTerminal` (plain and userns, users, Ctrl-C).
+  Smoke +4 (busybox `tty`, stderr on the tty, `-it` shell exit code, exec
+  -t into a userns container).
+- README: intro, `-it` demo (real transcript through `script`), Terminals
+  feature row, usage, package table, design decision, tests, limitations.
+
+### Test status
+- Local (sandbox, root): `go test -race ./...` 258 pass, 0 fail, 5 skips
+  (cgroup-limit tests; sandbox controllers are v1). Terminal tests passed
+  10x in a row. golangci-lint v2.16: 0 issues. Smoke 48/48 locally.
+
+### Next steps
+1. `mcr attach` (would allow `-dt`), streaming `stats`.
+2. Networking extras: random host port for `-p CTR`, port ranges,
+   user-defined networks with container-name DNS, IPv6.
+3. Allow-list seccomp profile (Docker's default), or load a JSON profile.
+
 ## Run 6: Dec 12 2026, 10:40 PM (final run of the slot)
 
 ### Done
