@@ -41,13 +41,15 @@ Handoff notes between build runs. Newest first.
   limitations.
 
 ### Test status
-- Local (sandbox, root): `go test -race ./...` all packages pass: 228 test
-  results (178 top-level), 0 fail, 4 skips (the same cgroup-limit tests;
+- Local (sandbox, root): `go test -race ./...` all packages pass: 229 test
+  results (179 top-level), 0 fail, 4 skips (the same cgroup-limit tests;
   this sandbox's controllers are on cgroup v1). golangci-lint v2.16: 0
   issues. Smoke 43/43 (cgroup and egress checks skip locally).
-- CI: c5f9ce9 failed (propagation bug, an exact fd-list check, flaky pids
-  test); fixes pushed in 24e1d73/b28bafe. See the CI section below for the
-  result on the final commit.
+- CI on 4a87045, all 4 jobs green: 229 test results pass as root (0 fail,
+  0 skip), smoke 47/47. Earlier pushes this run failed and were fixed:
+  c5f9ce9 (propagation bug, exact fd list, flaky pids test) and b28bafe
+  (the Go runtime keeps cgroup `cpu.max` open, so the fd check now
+  allows it).
 
 ### Next steps
 1. `-t` (pty) for run and exec, `mcr stats`, `mcr prune`.
