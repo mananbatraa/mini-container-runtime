@@ -62,6 +62,16 @@ func main() {
 		d, err := strconv.ParseFloat(arg(args, 0), 64)
 		check(err)
 		time.Sleep(time.Duration(d * float64(time.Second)))
+	case "spin":
+		// Burn one CPU for the given seconds (for stats and cpu.max).
+		d, err := strconv.ParseFloat(arg(args, 0), 64)
+		check(err)
+		fmt.Println("ready")
+		end := time.Now().Add(time.Duration(d * float64(time.Second)))
+		n := 0
+		for time.Now().Before(end) {
+			n++
+		}
 	case "env":
 		env := os.Environ()
 		sort.Strings(env)

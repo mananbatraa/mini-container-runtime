@@ -6,7 +6,12 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"text/tabwriter"
+	"time"
 
+	"github.com/mananbatraa/mini-container-runtime/internal/cgroups"
+	"github.com/mananbatraa/mini-container-runtime/internal/container"
+	"github.com/mananbatraa/mini-container-runtime/internal/image"
 	"github.com/mananbatraa/mini-container-runtime/internal/initproc"
 	"github.com/mananbatraa/mini-container-runtime/internal/network"
 	"github.com/mananbatraa/mini-container-runtime/internal/oci"
@@ -297,5 +302,131 @@ func TestParseUserNS(t *testing.T) {
 	}
 	if _, err := a.parseRun([]string{"--userns", "nope", "img"}); err == nil {
 		t.Error("bad --userns accepted")
+	}
+}
+
+func TestComputeStats(t *testing.T) {
+	before := cgroups.Stats{CPUUsageUsec: 1_000_000}
+	after := cgroups.Stats{CPUUsageUsec: 1_750_000, MemoryCurrent: 64 << 20, MemoryMax: 256 << 20, PidsCurrent: 3, PidsMax: 50, OOMKills: 1}
+	r := ComputeStats(before, after, 500*time.Millisecond)
+	// 750 ms of CPU in a 500 ms window = 1.5 CPUs.
+	if r.CPUPercent != 150 || r.MemoryPercent != 25 || r.PidsCurrent != 3 || r.PidsMax != 50 || r.OOMKills != 1 {
+		t.Fatalf("row: %+v", r)
+	}
+	// Unlimited memory has no percentage; a counter that went backwards
+	// (recreated cgroup) and a zero window give 0 % CPU.
+	r = ComputeStats(after, cgroups.Stats{CPUUsageUsec: 10, MemoryMax: -1}, time.Second)
+	if r.CPUPercent != 0 || r.MemoryPercent != 0 {
+		t.Fatalf("unlimited/backwards: %+v", r)
+	}
+	if r := ComputeStats(before, after, 0); r.CPUPercent != 0 {
+		t.Fatalf("zero window: %+v", r)
+	}
+
+	var buf bytes.Buffer
+	rows := []StatsRow{
+		{ID: "abc", Name: "web", CPUPercent: 12.345, MemoryCurrent: 1 << 20, MemoryMax: 4 << 20, MemoryPercent: 25, PidsCurrent: 2, PidsMax: 10},
+		{ID: "def", Name: "db", MemoryCurrent: 2048, MemoryMax: -1, PidsCurrent: 1, PidsMax: -1},
+		{ID: "ghi", Name: "nocontrollers", CPUPercent: 99.5},
+	}
+	if err := formatStats(tabwriter.NewWriter(&buf, 0, 4, 3, ' ', 0), rows); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{"CPU %", "12.35%", "1.0 MiB / 4.0 MiB", "25.00%", "2 / 10", "2.0 KiB / unlimited"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stats table lacks %q:\n%s", want, out)
+		}
+	}
+	// Without the memory/pids controllers usage is unknown, not zero.
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if got := strings.Join(strings.Fields(lines[len(lines)-1]), " "); got != "ghi nocontrollers 99.50% - - - 0" {
+		t.Errorf("row without controllers = %q", got)
+	}
+}
+
+func TestStatsAndPruneCommands(t *testing.T) {
+	env := map[string]string{"MCR_CGROUP_ROOT": t.TempDir()}
+	if _, _, code := runCLI(t, env, "stats", "--interval", "0s"); code != 2 {
+		t.Fatalf("bad interval: %d", code)
+	}
+	out, _, code := runCLI(t, env, "stats")
+	if code != 0 || !strings.HasPrefix(out, "CONTAINER ID") {
+		t.Fatalf("stats with nothing running: %d %q", code, out)
+	}
+	if out, _, code := runCLI(t, env, "stats", "--json"); code != 0 || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("stats --json: %d %q", code, out)
+	}
+	if _, errOut, code := runCLI(t, env, "stats", "ghost"); code != exitRuntimeError || !strings.Contains(errOut, "no such container") {
+		t.Fatalf("stats ghost: %d %q", code, errOut)
+	}
+	if _, _, code := runCLI(t, nil, "prune", "extra"); code != 2 {
+		t.Fatalf("prune with an argument: %d", code)
+	}
+	if out, _, code := runCLI(t, nil, "prune", "-a"); code != 0 || out != "Removed 0 containers, 0 layers\n" {
+		t.Fatalf("prune on empty store: %d %q", code, out)
+	}
+}
+
+func TestPruneRemovesStoppedContainersAndUnusedImages(t *testing.T) {
+	reg := rt.New()
+	defer reg.Close()
+	reg.Push("team/used", "v1", rt.NewImage(oci.ContainerConfig{Cmd: []string{"/x"}}, rt.Layer(rt.File("x", 0o755, "x"))))
+	reg.Push("team/unused", "v1", rt.NewImage(oci.ContainerConfig{Cmd: []string{"/y"}}, rt.Layer(rt.File("y", 0o755, "y"))))
+	root := t.TempDir()
+	env := map[string]string{"MCR_ROOT": root}
+	for _, name := range []string{"team/used:v1", "team/unused:v1"} {
+		if _, errOut, code := runCLI(t, env, "pull", reg.Host()+"/"+name); code != 0 {
+			t.Fatalf("pull %s: %s", name, errOut)
+		}
+	}
+	imgs, err := image.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, err := imgs.Get(reg.Host() + "/team/used:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := container.OpenStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(name string, st container.Status) {
+		c, err := cs.Create(container.Config{ID: container.NewID(), Name: name, Image: "team/used:v1", ImageID: used.ID, DiffIDs: used.DiffIDs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cs.UpdateState(c.ID, func(s *container.State) { s.Status = st }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("done", container.Stopped)
+	mk("fresh", container.Created) // may be starting: prune leaves it
+
+	out, errOut, code := runCLI(t, env, "prune", "-a")
+	if code != 0 {
+		t.Fatalf("prune: %d %q", code, errOut)
+	}
+	if !strings.Contains(out, "Deleted container: ") || !strings.Contains(out, " done\n") || strings.Contains(out, "fresh") ||
+		!strings.Contains(out, "team/unused") || strings.Contains(out, "team/used") || !strings.HasSuffix(out, "Removed 1 containers, 1 layers\n") {
+		t.Fatalf("prune output:\n%s", out)
+	}
+	left, _ := cs.List()
+	if len(left) != 1 || left[0].Name != "fresh" {
+		t.Fatalf("containers left: %v", left)
+	}
+	list, _ := imgs.List()
+	if len(list) != 1 || list[0].ID != used.ID {
+		t.Fatalf("images left: %v", list)
+	}
+}
+
+func TestUnusedImages(t *testing.T) {
+	a := &image.Image{ID: "sha256:aa"}
+	b := &image.Image{ID: "sha256:bb"}
+	got := UnusedImages([]*image.Image{a, b}, []*container.Container{{Config: container.Config{ImageID: "sha256:bb"}}})
+	if len(got) != 1 || got[0] != a {
+		t.Fatalf("unused = %v", got)
 	}
 }

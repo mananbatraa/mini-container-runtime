@@ -63,6 +63,9 @@ Commands:
   kill [-s SIGNAL] CONTAINER...
   rm [-f] CONTAINER...  Remove containers
   logs CONTAINER        Print a detached container's output
+  stats [--interval D] [--json] [CONTAINER...]
+                        Show CPU, memory and pid usage of running containers
+  prune [-a]            Remove stopped containers (-a: and unused images)
   inspect CONTAINER     Print a container's config and state as JSON
   network ls            Show the bridge network and its leases
   network prune         Remove the bridge and its nftables table when unused
@@ -135,6 +138,10 @@ func Main(args []string, env Env) int {
 		err = a.logs(rest)
 	case "inspect":
 		err = a.inspect(rest)
+	case "stats":
+		err = a.stats(rest)
+	case "prune":
+		err = a.prune(rest)
 	case "network":
 		err = a.network(rest)
 	case "version":
