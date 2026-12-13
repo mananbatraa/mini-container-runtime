@@ -41,9 +41,10 @@ if grep -qw memory "$(awk '$9 == "cgroup2" {print $5; exit}' /proc/self/mountinf
   check "cpu.max"                 "25000 100000"    "$MCR" run --rm --cpus 0.25 busybox:1.37 cat /sys/fs/cgroup/cpu.max
   # tail buffers /dev/zero looking for a newline that never comes.
   check "OOM kill"                "code=137"        bash -c "\"$MCR\" run --rm -m 16m busybox:1.37 tail /dev/zero; echo code=\$?"
-  "$MCR" run -d --name smoke-stats -m 64m --pids-limit 30 busybox:1.37 sleep 60 >/dev/null
+  "$MCR" run -d --name smoke-stats -m 64m --pids-limit 30 --cpus 0.5 busybox:1.37 sh -c 'while :; do :; done' >/dev/null
   check "stats memory limit"      "/ 64.0 MiB"      "$MCR" stats smoke-stats
   check "stats pids limit"        "/ 30"            "$MCR" stats smoke-stats
+  "$MCR" stats --interval 1s      # shown in the log: CPU % held near 50 by cpu.max
   "$MCR" rm -f smoke-stats >/dev/null
 elif [[ "${SMOKE_REQUIRE_CGROUPS:-0}" == 1 ]]; then
   echo "FAIL cgroup v2 memory controller unavailable"; exit 1
