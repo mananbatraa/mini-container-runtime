@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -363,9 +364,10 @@ func (s *Store) fetchLayer(ctx context.Context, c *registry.Client, ref referenc
 	return nil
 }
 
-// Remove drops name (a reference or ID) from the index. When no reference
-// is left the image is deleted; layers no other image uses are removed
-// unless inUse reports them as used by a container.
+// Remove drops name (a reference or ID) from the index. A reference only
+// untags the image while it has others; an ID deletes the image with all its
+// references. Layers no other image uses are removed unless inUse reports
+// them as used by a container.
 func (s *Store) Remove(name string, inUse func(diffID digest.Digest) bool) ([]digest.Digest, error) {
 	l, err := s.lock()
 	if err != nil {
@@ -380,7 +382,9 @@ func (s *Store) Remove(name string, inUse func(diffID digest.Digest) bool) ([]di
 	if err != nil {
 		return nil, err
 	}
-	if ref, perr := reference.Parse(name); perr == nil && len(img.Refs) > 1 {
+	// An ID prefix such as "3f2a9c" also parses as a reference, so untag
+	// only when the name really is one of the image's references.
+	if ref, perr := reference.Parse(name); perr == nil && len(img.Refs) > 1 && slices.Contains(img.Refs, ref.String()) {
 		img.Refs = without(img.Refs, ref.String())
 		return nil, fsutil.WriteJSON(s.indexPath(), idx, 0o600)
 	}

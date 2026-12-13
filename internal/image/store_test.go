@@ -234,6 +234,35 @@ func TestRemove(t *testing.T) {
 	}
 }
 
+func TestRemoveMultiTagImage(t *testing.T) {
+	s, c, reg := setup(t)
+	img := rt.NewImage(oci.ContainerConfig{}, baseLayer)
+	reg.Push("test/multi", "v1", img)
+	reg.Push("test/multi", "v2", img)
+	a, _ := s.Pull(context.Background(), c, ref(t, reg, "test/multi:v1"), oci.HostPlatform(), nil)
+	b, _ := s.Pull(context.Background(), c, ref(t, reg, "test/multi:v2"), oci.HostPlatform(), nil)
+	if a == nil || b == nil || a.ID != b.ID {
+		t.Fatalf("same image under two tags: %v %v", a, b)
+	}
+	// A reference only untags while others remain.
+	if removed, err := s.Remove(reg.Host()+"/test/multi:v1", nil); err != nil || len(removed) != 0 {
+		t.Fatalf("untag: %v %v", removed, err)
+	}
+	reg.Push("test/multi", "v3", img)
+	if _, err := s.Pull(context.Background(), c, ref(t, reg, "test/multi:v3"), oci.HostPlatform(), nil); err != nil {
+		t.Fatal(err)
+	}
+	// An ID prefix parses as a reference too ("docker.io/library/<hex>"), but
+	// must delete the image with all its tags, not untag a ref it lacks.
+	removed, err := s.Remove(a.ID.Hex()[:8], nil)
+	if err != nil || len(removed) != 1 || s.layerDone(a.DiffIDs[0]) {
+		t.Fatalf("remove by ID: removed=%v err=%v", removed, err)
+	}
+	if imgs, _ := s.List(); len(imgs) != 0 {
+		t.Fatalf("images left: %+v", imgs[0])
+	}
+}
+
 func TestHumanBytes(t *testing.T) {
 	for n, want := range map[int64]string{0: "0 B", 1023: "1023 B", 1024: "1.0 KiB", 3 * 1024 * 1024: "3.0 MiB", 5 << 30: "5.0 GiB"} {
 		if got := HumanBytes(n); got != want {
