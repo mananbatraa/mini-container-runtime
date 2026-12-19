@@ -67,6 +67,8 @@ Commands:
                         Show CPU, memory and pid usage of running containers
   prune [-a]            Remove stopped containers (-a: and unused images)
   inspect CONTAINER     Print a container's config and state as JSON
+  port CONTAINER [PRIVATE_PORT[/PROTO]]
+                        List a running container's published ports
   network ls            Show the bridge network and its leases
   network prune         Remove the bridge and its nftables table when unused
   version               Print the version
@@ -138,6 +140,8 @@ func Main(args []string, env Env) int {
 		err = a.logs(rest)
 	case "inspect":
 		err = a.inspect(rest)
+	case "port":
+		err = a.port(rest)
 	case "stats":
 		err = a.stats(rest)
 	case "prune":

@@ -111,6 +111,15 @@ check "userns + bridge"           "hello-from-web"  "$MCR" run --rm --userns aut
 check "network ls lease"          "$web_ip"         "$MCR" network ls
 "$MCR" rm -f smoke-web >/dev/null
 check "port freed after rm"       "code=7"          bash -c "curl -s -m 3 http://127.0.0.1:18080/; echo code=\$?"
+# No host port given: one is picked from the ephemeral range at start.
+"$MCR" run -d --name smoke-rand --net bridge -p 127.0.0.1::80 busybox:1.37 \
+  sh -c 'mkdir /www && echo hello-from-rand > /www/index.html && httpd -f -p 80 -h /www' >/dev/null
+sleep 1
+rand_addr=$("$MCR" port smoke-rand 80)
+check "picked host port"          "127.0.0.1:"      echo "$rand_addr"
+check "picked port answers"       "hello-from-rand" curl -s -m 5 "http://$rand_addr/"
+check "ps shows picked port"      "$rand_addr->80/tcp" "$MCR" ps
+"$MCR" rm -f smoke-rand >/dev/null
 if "$MCR" run --rm --net bridge alpine:3.20 wget -q -T 10 -O /dev/null http://example.com/ >/dev/null 2>&1; then
   check "egress via NAT + DNS"    "egress-ok"       "$MCR" run --rm --net bridge alpine:3.20 sh -c 'wget -q -T 10 -O /dev/null http://example.com/ && echo egress-ok'
 elif [[ "${SMOKE_REQUIRE_EGRESS:-0}" == 1 ]]; then

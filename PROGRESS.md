@@ -2,6 +2,50 @@
 
 Handoff notes between build runs. Newest first.
 
+## Improvement run: Dec 19 2026, 3:20 AM
+
+### Done
+- **Picked host ports, port ranges, `-P` and `mcr port`.**
+  - `-p` now takes `[[HOST_IP:][HOST_PORT]:]CONTAINER_PORT[/proto]`:
+    `-p 80`, `-p 127.0.0.1::80` leave the host port to be picked; ranges
+    `-p 8000-8002:80-82` map in order and `-p 9000-9002` picks each.
+    `network.ParsePorts` replaces `ParsePort` (a range yields one mapping
+    per port; mismatched range lengths are refused).
+  - A host port of 0 means "pick at start". `Manager.Attach`, under the
+    host-wide lease lock, calls `Assign`: scan the host's
+    `ip_local_port_range` (`EphemeralRange`, Linux default on a bad file)
+    from a random offset, skip ports live leases or the request's own
+    mappings claim and ports `HostPortFree` can't bind now. The picked
+    ports go to the nft map, the lease and `State.Network.Ports`; the
+    config keeps 0, so a restart picks again (as Docker does).
+  - `-P` publishes the image's `ExposedPorts` (new field in
+    `oci.ContainerConfig`; `network.ExposedPorts` sorts them, skips sctp,
+    expands ranges), except a port `-p` already maps.
+  - `container.PublishedPorts` (picked ports while running, else config)
+    feeds `ps`; new `mcr port CONTAINER [PRIVATE[/proto]]`.
+- Tests: `TestParsePorts` (new forms, ranges, 1-65535, malformed),
+  `TestPortStrings`, `TestExposedPorts`, `TestEphemeralRange`,
+  `TestAssignPicksFreePorts` (held/own/other proto/other address/busy
+  host port/wrap/exhausted/top of range), `TestHostPortFree` (real
+  sockets), `TestManagerAssignsAroundLeases`, `TestCreatePublishAll`,
+  `TestPortCommandErrors`, `-P`/range parse cases; integration
+  `TestPublishedPortsPickedAtStart` (range, distinct ports, dial, `port`,
+  `ps`, `network ls`, config keeps 0, `-P` from the probe image's
+  EXPOSE, freed on rm, `port` on a stopped container). Smoke +3.
+- README: features row, demo transcript (real), usage, design decision,
+  sequence diagram step, tests, limitations.
+
+### Test status
+- Local (sandbox, root): `go test -race ./...` 267 pass, 0 fail, 5 skips
+  (cgroup-limit tests; sandbox controllers are v1). golangci-lint v2.16:
+  0 issues. Smoke 51/51 locally (`MCR_REGISTRY_MIRROR=mirror.gcr.io`).
+
+### Next steps
+1. `mcr attach` (would allow `-dt`), streaming `stats`.
+2. A host range for one container port (`-p 8000-8010:80`), user-defined
+   networks with container-name DNS, IPv6.
+3. Allow-list seccomp profile (Docker's default), or load a JSON profile.
+
 ## Improvement run: Dec 13 2026, 3:20 AM
 
 ### Done

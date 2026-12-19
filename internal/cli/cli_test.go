@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"reflect"
 	"strings"
@@ -149,10 +150,34 @@ func TestParseRun(t *testing.T) {
 	if o.create.Network != "bridge" || !reflect.DeepEqual(o.create.Ports, wantPorts) {
 		t.Fatalf("ports: %+v", o.create)
 	}
+	// No host port picks one at start; a range expands; -P is recorded.
+	o, err = a.parseRun([]string{"--net", "bridge", "-p", "80", "-p", "127.0.0.1::9000-9001", "-P", "img"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPorts = []network.Port{
+		{ContainerPort: 80, Proto: "tcp"},
+		{HostIP: "127.0.0.1", ContainerPort: 9000, Proto: "tcp"},
+		{HostIP: "127.0.0.1", ContainerPort: 9001, Proto: "tcp"},
+	}
+	if !o.create.PublishAll || !reflect.DeepEqual(o.create.Ports, wantPorts) {
+		t.Fatalf("open ports: %+v", o.create)
+	}
 	for _, bad := range [][]string{{}, {"-m", "lots", "img"}, {"--cpus", "-1", "img"}, {"-v", "rel:/c", "img"}, {"--pull", "sometimes", "img"},
-		{"-p", "8080:80", "img"}, {"--net", "bridge", "-p", "80", "img"}} {
+		{"-p", "8080:80", "img"}, {"-P", "img"}, {"--net", "bridge", "-p", "8000-8001:80", "img"}} {
 		if _, err := a.parseRun(bad); err == nil {
 			t.Errorf("parseRun(%v) succeeded", bad)
+		}
+	}
+}
+
+func TestPortCommandErrors(t *testing.T) {
+	a := &app{root: t.TempDir()}
+	for _, args := range [][]string{{}, {"c", "80", "81"}, {"c", "80/sctp"}, {"c", "1:80"}, {"c", "80-81"}, {"c", "x"}} {
+		err := a.port(args)
+		var u usageError
+		if !errors.As(err, &u) {
+			t.Errorf("port %v: %v, want a usage error", args, err)
 		}
 	}
 }

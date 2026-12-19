@@ -131,6 +131,7 @@ func TestCreateValidation(t *testing.T) {
 		"limits w/o cgroup": {Image: testImage, Resources: cgroups.Resources{PidsMax: 5}},
 		"tiny memory":       {Image: testImage, Resources: cgroups.Resources{MemoryMax: 1024}},
 		"ports w/o bridge":  {Image: testImage, Ports: []netpkg.Port{{HostPort: 80, ContainerPort: 80, Proto: "tcp"}}},
+		"-P w/o bridge":     {Image: testImage, PublishAll: true},
 		"conflicting ports": {Image: testImage, Network: NetworkBridge, Ports: []netpkg.Port{
 			{HostPort: 80, ContainerPort: 80, Proto: "tcp"}, {HostIP: "127.0.0.1", HostPort: 80, ContainerPort: 81, Proto: "tcp"},
 		}},
@@ -159,6 +160,43 @@ func TestCreateBridgeKeepsPorts(t *testing.T) {
 	// Without a manager (no valid bridge config) starting fails cleanly.
 	if _, _, err := r.attachNetwork(loaded, 1, 0); err == nil {
 		t.Error("attach without a manager succeeded")
+	}
+}
+
+func TestCreatePublishAll(t *testing.T) {
+	r := newRuntime(t)
+	img := *testImage
+	img.Config.ExposedPorts = map[string]struct{}{"80/tcp": {}, "443/tcp": {}, "53/udp": {}}
+	// -p 8080:80 keeps its host port; the other exposed ports get a host
+	// port at start, in a stable order.
+	fixed := netpkg.Port{HostPort: 8080, ContainerPort: 80, Proto: "tcp"}
+	c, err := r.Create(CreateOptions{Image: &img, Network: NetworkBridge, PublishAll: true, Ports: []netpkg.Port{fixed}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []netpkg.Port{fixed, {ContainerPort: 443, Proto: "tcp"}, {ContainerPort: 53, Proto: "udp"}}
+	if !reflect.DeepEqual(c.Ports, want) {
+		t.Fatalf("ports %+v, want %+v", c.Ports, want)
+	}
+	// Not running: the configured mappings.
+	if got := PublishedPorts(c); !reflect.DeepEqual(got, want) {
+		t.Errorf("PublishedPorts (created) = %+v", got)
+	}
+	// Running on the bridge: the mappings as published, host ports picked.
+	assigned := []netpkg.Port{fixed, {HostPort: 32768, ContainerPort: 443, Proto: "tcp"}, {HostPort: 32769, ContainerPort: 53, Proto: "udp"}}
+	c.State = State{Status: Running, Pid: os.Getpid(), PidStart: startTime(t, os.Getpid()),
+		Network: &netpkg.Attachment{Ports: assigned}}
+	if got := PublishedPorts(c); !reflect.DeepEqual(got, assigned) {
+		t.Errorf("PublishedPorts (running) = %+v", got)
+	}
+	// An image without EXPOSE: -P adds nothing.
+	c, err = r.Create(CreateOptions{Image: testImage, Network: NetworkBridge, PublishAll: true})
+	if err != nil || len(c.Ports) != 0 {
+		t.Fatalf("no exposed ports: %+v, %v", c, err)
+	}
+	img.Config.ExposedPorts = map[string]struct{}{"http": {}}
+	if _, err := r.Create(CreateOptions{Image: &img, Network: NetworkBridge, PublishAll: true}); err == nil {
+		t.Error("a malformed exposed port was accepted")
 	}
 }
 
