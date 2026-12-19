@@ -80,6 +80,8 @@ func run(m *testing.M) int {
 		Env:        []string{"PATH=/bin", "IMAGE_VAR=from-image"},
 		Cmd:        []string{"/bin/probe", "echo", "default-cmd"},
 		WorkingDir: "/work",
+		// For run -P (TestPublishedPortsPickedAtStart).
+		ExposedPorts: map[string]struct{}{"7005/tcp": {}, "7006/udp": {}},
 	},
 		rt.Layer(
 			rt.Dir("bin/", 0o755),

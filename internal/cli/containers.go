@@ -58,7 +58,8 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 	fs.StringVar(&o.create.User, "u", "", "user[:group] to run as (name or id)")
 	fs.StringVar(&o.create.Hostname, "hostname", "", "container hostname (default: short ID)")
 	fs.StringVar(&o.create.Network, "net", container.NetworkNone, "network: none (own namespace, loopback only), bridge (eth0 on the host bridge, NAT) or host")
-	fs.Var(&publish, "p", "publish a port, [HOST_IP:]HOST_PORT:CONTAINER_PORT[/tcp|udp] (repeatable; --net bridge)")
+	fs.Var(&publish, "p", "publish a port or range, [[HOST_IP:][HOST_PORT]:]CONTAINER_PORT[/tcp|udp]; no host port picks a free one (repeatable; --net bridge)")
+	fs.BoolVar(&o.create.PublishAll, "P", false, "publish every port the image exposes on a free host port (--net bridge)")
 	fs.StringVar(&memory, "m", "", "memory limit, e.g. 256m")
 	fs.Float64Var(&cpus, "cpus", 0, "CPU limit, e.g. 0.5")
 	fs.Int64Var(&pids, "pids-limit", 0, "maximum number of processes")
@@ -123,14 +124,17 @@ func (a *app) parseRun(args []string) (*runOptions, error) {
 		o.create.Mounts = append(o.create.Mounts, m)
 	}
 	for _, v := range publish {
-		p, err := network.ParsePort(v)
+		ps, err := network.ParsePorts(v)
 		if err != nil {
 			return nil, usageError{err}
 		}
-		o.create.Ports = append(o.create.Ports, p)
+		o.create.Ports = append(o.create.Ports, ps...)
 	}
 	if len(o.create.Ports) > 0 && o.create.Network != container.NetworkBridge {
 		return nil, usageError{errors.New("-p needs --net bridge")}
+	}
+	if o.create.PublishAll && o.create.Network != container.NetworkBridge {
+		return nil, usageError{errors.New("-P needs --net bridge")}
 	}
 	sec, err := ParseSecurity(capAdd, capDrop, securityOpts, privileged)
 	if err != nil {
@@ -516,7 +520,7 @@ func (a *app) ps(args []string) error {
 		pid, mem, ports := "-", "-", ""
 		if status == container.Running {
 			pid = fmt.Sprint(c.State.Pid)
-			ports = network.FormatPorts(c.Ports)
+			ports = network.FormatPorts(container.PublishedPorts(c))
 			if rt.Cgroups != nil {
 				if s, err := rt.Cgroups.Load(c.ID).Stats(); err == nil && s.MemoryCurrent > 0 {
 					mem = image.HumanBytes(s.MemoryCurrent)
@@ -693,4 +697,53 @@ func (a *app) inspect(args []string) error {
 	enc := json.NewEncoder(a.env.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(out)
+}
+
+// port lists a running container's published ports, or the host
+// addresses one private port (80 or 80/udp) is published on.
+func (a *app) port(args []string) error {
+	fs := a.flagSet("port", "CONTAINER [PRIVATE_PORT[/PROTO]]")
+	if err := fs.Parse(args); err != nil {
+		return parseError(err)
+	}
+	if fs.NArg() < 1 || fs.NArg() > 2 {
+		return usageError{errors.New("expected a container and at most one private port")}
+	}
+	var want *network.Port
+	if fs.NArg() == 2 {
+		spec, proto, hasProto := strings.Cut(fs.Arg(1), "/")
+		if !hasProto {
+			proto = "tcp"
+		}
+		ps, err := network.ParsePorts(spec + "/" + proto)
+		if err != nil || len(ps) != 1 || strings.Contains(spec, ":") {
+			return usageError{fmt.Errorf("private port %q: want PORT[/tcp|udp]", fs.Arg(1))}
+		}
+		want = &ps[0]
+	}
+	rt, err := a.runtime()
+	if err != nil {
+		return err
+	}
+	c, err := rt.Containers.Find(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if container.DisplayStatus(c) != container.Running {
+		return fmt.Errorf("container %s is not running", c.Name)
+	}
+	found := false
+	for _, p := range container.PublishedPorts(c) {
+		switch {
+		case want == nil:
+			_, _ = fmt.Fprintf(a.env.Stdout, "%s -> %s\n", p.Private(), p.Public())
+		case p.ContainerPort == want.ContainerPort && p.Proto == want.Proto:
+			_, _ = fmt.Fprintln(a.env.Stdout, p.Public())
+			found = true
+		}
+	}
+	if want != nil && !found {
+		return fmt.Errorf("no public port %s published for %s", want.Private(), c.Name)
+	}
+	return nil
 }

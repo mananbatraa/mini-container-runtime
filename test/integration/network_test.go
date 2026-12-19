@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -154,6 +155,124 @@ func TestPublishedPorts(t *testing.T) {
 	if out := mustProbe(t, []string{"--net", "bridge", "-p", "17002:80"}, "echo", "reused"); out != "reused" {
 		t.Errorf("reuse = %q", out)
 	}
+}
+
+func TestPublishedPortsPickedAtStart(t *testing.T) {
+	requireRoot(t)
+	lo, hi := ephemeralRange(t)
+	// -p IP::CTR and -p CTR: the host port comes from the ephemeral range.
+	a := startServer(t, "randsrv", 7004, "-p", "127.0.0.1::7004", "-p", "7104")
+	b := startServer(t, "randsrv2", 7004, "-p", "127.0.0.1::7004")
+	if len(a.State.Network.Ports) != 2 || len(b.State.Network.Ports) != 1 {
+		t.Fatalf("ports: %+v / %+v", a.State.Network.Ports, b.State.Network.Ports)
+	}
+	pa, pb := a.State.Network.Ports[0], b.State.Network.Ports[0]
+	for _, p := range append(a.State.Network.Ports, pb) {
+		if p.HostPort < lo || p.HostPort > hi {
+			t.Errorf("host port %d outside the ephemeral range %d-%d", p.HostPort, lo, hi)
+		}
+	}
+	if pa.HostIP != "127.0.0.1" || pa.ContainerPort != 7004 || a.State.Network.Ports[1].HostIP != "" {
+		t.Errorf("mapping: %+v", a.State.Network.Ports)
+	}
+	if pa.HostPort == pb.HostPort || pa.HostPort == a.State.Network.Ports[1].HostPort {
+		t.Errorf("two mappings got host port %d", pa.HostPort)
+	}
+	for name, p := range map[string]int{"randsrv": pa.HostPort, "randsrv2": pb.HostPort} {
+		got, err := hostDial(fmt.Sprintf("127.0.0.1:%d", p))
+		if err != nil || !strings.HasPrefix(got, "hello from "+name) {
+			t.Errorf("dial %s on %d = %q, %v", name, p, got, err)
+		}
+	}
+
+	// mcr port and ps show the picked ports; the config keeps "pick one",
+	// so a restart could pick again, as with Docker.
+	want := fmt.Sprintf("127.0.0.1:%d", pa.HostPort)
+	if r := mcr(t, "port", "randsrv", "7004"); r.code != 0 || strings.TrimSpace(r.stdout) != want {
+		t.Errorf("port randsrv 7004 = %+v, want %s", r, want)
+	}
+	all := mcr(t, "port", "randsrv")
+	wantAll := fmt.Sprintf("7004/tcp -> %s\n7104/tcp -> 0.0.0.0:%d\n", want, a.State.Network.Ports[1].HostPort)
+	if all.code != 0 || all.stdout != wantAll {
+		t.Errorf("port randsrv = %q, want %q", all.stdout, wantAll)
+	}
+	if r := mcr(t, "port", "randsrv", "7004/udp"); r.code != 125 || !strings.Contains(r.stderr, "no public port 7004/udp") {
+		t.Errorf("port 7004/udp: %+v", r)
+	}
+	if r := mcr(t, "ps"); !strings.Contains(r.stdout, fmt.Sprintf("127.0.0.1:%d->7004/tcp", pa.HostPort)) {
+		t.Errorf("ps: %s", r.stdout)
+	}
+	if r := mcr(t, "network", "ls"); !strings.Contains(r.stdout, fmt.Sprintf("127.0.0.1:%d->7004/tcp", pb.HostPort)) {
+		t.Errorf("network ls: %s", r.stdout)
+	}
+	if in := inspectConfigPorts(t, "randsrv"); in != "0,0" {
+		t.Errorf("configured host ports = %s, want 0,0 (picked at start)", in)
+	}
+
+	// -P publishes what the image exposes: 7005/tcp and 7006/udp.
+	c := startServer(t, "pallsrv", 7005, "-P")
+	if n := len(c.State.Network.Ports); n != 2 {
+		t.Fatalf("-P published %+v", c.State.Network.Ports)
+	}
+	tcp := c.State.Network.Ports[0]
+	if tcp.ContainerPort != 7005 || tcp.Proto != "tcp" || c.State.Network.Ports[1].Proto != "udp" {
+		t.Fatalf("-P order: %+v", c.State.Network.Ports)
+	}
+	if got, err := hostDial(fmt.Sprintf("127.0.0.1:%d", tcp.HostPort)); err != nil || !strings.HasPrefix(got, "hello from pallsrv") {
+		t.Errorf("dial -P port %d = %q, %v", tcp.HostPort, got, err)
+	}
+	if r := runProbe(t, []string{"-P"}, "true"); r.code != 2 || !strings.Contains(r.stderr, "-P needs --net bridge") {
+		t.Errorf("-P without bridge: %+v", r)
+	}
+
+	// Once the container is gone, its picked port is no longer forwarded
+	// and mcr port refuses a container that isn't running.
+	mcr(t, "rm", "-f", "randsrv2")
+	waitFor(t, "randsrv2 lease released", func() bool {
+		return !strings.Contains(mcr(t, "network", "ls").stdout, fmt.Sprintf(":%d->", pb.HostPort))
+	})
+	if _, err := hostDial(fmt.Sprintf("127.0.0.1:%d", pb.HostPort)); err == nil {
+		t.Error("picked port still forwarded after rm")
+	}
+	if r := mcr(t, "run", "--name", "stoppedsrv", "--net", "bridge", "-p", "80", probeRef, "/bin/probe", "echo", "done"); r.code != 0 {
+		t.Fatalf("run: %+v", r)
+	}
+	t.Cleanup(func() { mcr(t, "rm", "-f", "stoppedsrv") })
+	if r := mcr(t, "port", "stoppedsrv"); r.code != 125 || !strings.Contains(r.stderr, "not running") {
+		t.Errorf("port on a stopped container: %+v", r)
+	}
+}
+
+// ephemeralRange reads the host's ip_local_port_range.
+func ephemeralRange(t *testing.T) (lo, hi int) {
+	t.Helper()
+	b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Sscan(string(b), &lo, &hi); err != nil {
+		t.Fatal(err)
+	}
+	return lo, hi
+}
+
+// inspectConfigPorts lists the configured host ports, comma-separated.
+func inspectConfigPorts(t *testing.T, name string) string {
+	t.Helper()
+	r := mcr(t, "inspect", name)
+	var in struct {
+		Ports []struct {
+			HostPort int `json:"hostPort"`
+		} `json:"ports"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &in); err != nil {
+		t.Fatalf("inspect %s: %v", name, err)
+	}
+	s := make([]string, len(in.Ports))
+	for i, p := range in.Ports {
+		s[i] = strconv.Itoa(p.HostPort)
+	}
+	return strings.Join(s, ",")
 }
 
 // outsideWorld builds a network namespace standing in for the internet:
