@@ -232,6 +232,12 @@ type inspected struct {
 			Gateway  string `json:"gateway"`
 			MAC      string `json:"mac"`
 			HostVeth string `json:"hostVeth"`
+			Ports    []struct {
+				HostIP        string `json:"hostIP"`
+				HostPort      int    `json:"hostPort"`
+				ContainerPort int    `json:"containerPort"`
+				Proto         string `json:"proto"`
+			} `json:"ports"`
 		} `json:"network"`
 	} `json:"state"`
 	Cgroup *struct {

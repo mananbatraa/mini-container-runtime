@@ -107,6 +107,9 @@ type ContainerConfig struct {
 	Entrypoint []string `json:"Entrypoint,omitempty"`
 	Cmd        []string `json:"Cmd,omitempty"`
 	WorkingDir string   `json:"WorkingDir,omitempty"`
+	// ExposedPorts are the image's EXPOSE lines ("80/tcp": {}); run -P
+	// publishes them.
+	ExposedPorts map[string]struct{} `json:"ExposedPorts,omitempty"`
 }
 
 // RootFS lists the uncompressed layer digests.

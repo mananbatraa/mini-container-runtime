@@ -54,6 +54,9 @@ type CreateOptions struct {
 	Hostname   string
 	Network    string
 	Ports      []netpkg.Port
+	// PublishAll adds every port the image exposes, on a host port picked
+	// at start (run -P); a port -p already maps is left as -p says.
+	PublishAll bool
 	Resources  cgroups.Resources
 	Mounts     []initproc.Mount
 	Readonly   bool
@@ -92,6 +95,16 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 	}
 	if len(o.Ports) > 0 && network != NetworkBridge {
 		return nil, errors.New("publishing ports (-p) needs --net bridge")
+	}
+	if o.PublishAll {
+		if network != NetworkBridge {
+			return nil, errors.New("publishing exposed ports (-P) needs --net bridge")
+		}
+		ports, err := publishExposed(o.Ports, o.Image.Config.ExposedPorts)
+		if err != nil {
+			return nil, err
+		}
+		o.Ports = ports
 	}
 	if err := netpkg.CheckPorts(o.Ports); err != nil {
 		return nil, err
@@ -173,6 +186,26 @@ func (r *Runtime) Create(o CreateOptions) (*Container, error) {
 		cfg.UserNS = m
 		return nil
 	})
+}
+
+// publishExposed appends to ports a mapping with a host port to pick for
+// each exposed port that ports doesn't already map.
+func publishExposed(ports []netpkg.Port, exposed map[string]struct{}) ([]netpkg.Port, error) {
+	all, err := netpkg.ExposedPorts(exposed)
+	if err != nil {
+		return nil, err
+	}
+	out := append([]netpkg.Port(nil), ports...)
+	for _, e := range all {
+		mapped := false
+		for _, p := range ports {
+			mapped = mapped || (p.ContainerPort == e.ContainerPort && p.Proto == e.Proto)
+		}
+		if !mapped {
+			out = append(out, e)
+		}
+	}
+	return out, nil
 }
 
 // MergeArgs combines image and user entrypoint/cmd the way Docker does:

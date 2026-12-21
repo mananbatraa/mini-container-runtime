@@ -32,6 +32,12 @@ type Manager struct {
 	Sysctl func(path, value string) error
 	// TableExists reports whether an nftables table (family ip) exists.
 	TableExists func(table string) bool
+	// PortRange is the pool for host ports left to pick (default: the
+	// host's ephemeral range), PortFree checks one can be bound (default
+	// HostPortFree) and Intn picks where the scan starts (math/rand).
+	PortRange func() (lo, hi uint16)
+	PortFree  func(Port) bool
+	Intn      func(n int) int
 }
 
 // NewManager returns a manager with the real system hooks.
@@ -45,6 +51,8 @@ func NewManager(c Config) *Manager {
 			return os.WriteFile(path, []byte(value), 0o644)
 		},
 		TableExists: NftTableExists,
+		PortRange:   func() (uint16, uint16) { return EphemeralRange(os.ReadFile) },
+		PortFree:    HostPortFree,
 	}
 }
 
@@ -78,8 +86,9 @@ func (m *Manager) lock() (*fsutil.Lock, error) {
 // the bridge: it allocates an address, creates the veth pair with its
 // container end as eth0, configures eth0 and the default route from the
 // host (so it works the same with a user namespace, whose root could not
-// touch the host), and publishes the ports. On failure nothing is left
-// behind.
+// touch the host), and publishes the ports, picking a free host port for
+// each that leaves it open (the attachment has the ports as published).
+// On failure nothing is left behind.
 func (m *Manager) Attach(req AttachRequest) (_ *Attachment, err error) {
 	if err := CheckPorts(req.Ports); err != nil {
 		return nil, err
@@ -95,6 +104,10 @@ func (m *Manager) Attach(req AttachRequest) (_ *Attachment, err error) {
 		return nil, err
 	}
 	if err := portConflict(leases, req.Ports); err != nil {
+		return nil, err
+	}
+	ports, err := m.assignHostPorts(leases, req.Ports)
+	if err != nil {
 		return nil, err
 	}
 	host, err := netlink.Dial()
@@ -115,7 +128,7 @@ func (m *Manager) Attach(req AttachRequest) (_ *Attachment, err error) {
 	}
 	a := &Attachment{
 		Bridge: m.Config.Bridge, IP: ip.String(), Gateway: m.Config.Gateway.String(),
-		MAC: MACFor(ip).String(), HostVeth: HostVeth(req.ContainerID), Ports: req.Ports,
+		MAC: MACFor(ip).String(), HostVeth: HostVeth(req.ContainerID), Ports: ports,
 	}
 	a.PrefixLen, _ = m.Config.Subnet.Mask.Size()
 
@@ -143,19 +156,19 @@ func (m *Manager) Attach(req AttachRequest) (_ *Attachment, err error) {
 	if err := configureContainerEnd(nsPath, &net.IPNet{IP: ip, Mask: m.Config.Subnet.Mask}, m.Config.Gateway); err != nil {
 		return nil, err
 	}
-	if len(req.Ports) > 0 {
-		if err := m.Nft(PublishScript(m.Config, req.Ports, a.IP)); err != nil {
+	if len(ports) > 0 {
+		if err := m.Nft(PublishScript(m.Config, ports, a.IP)); err != nil {
 			return nil, fmt.Errorf("publish ports: %w", err)
 		}
 		defer func() {
 			if err != nil {
-				m.unpublish(req.Ports)
+				m.unpublish(ports)
 			}
 		}()
 	}
 	if err := writeLease(m.Config, Lease{
 		IP: a.IP, ContainerID: req.ContainerID, Pid: req.Pid, PidStart: req.PidStart,
-		HostVeth: a.HostVeth, Ports: req.Ports,
+		HostVeth: a.HostVeth, Ports: ports,
 	}); err != nil {
 		return nil, fmt.Errorf("record lease: %w", err)
 	}

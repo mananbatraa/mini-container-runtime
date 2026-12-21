@@ -5,27 +5,85 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
 
-func TestParsePort(t *testing.T) {
-	good := map[string]Port{
-		"8080:80":             {HostPort: 8080, ContainerPort: 80, Proto: "tcp"},
-		"53:53/udp":           {HostPort: 53, ContainerPort: 53, Proto: "udp"},
-		"127.0.0.1:8080:80":   {HostIP: "127.0.0.1", HostPort: 8080, ContainerPort: 80, Proto: "tcp"},
-		"0.0.0.0:9000:90/tcp": {HostPort: 9000, ContainerPort: 90, Proto: "tcp"},
+func TestParsePorts(t *testing.T) {
+	tcp := func(ip string, host, ctr uint16) Port {
+		return Port{HostIP: ip, HostPort: host, ContainerPort: ctr, Proto: "tcp"}
+	}
+	good := map[string][]Port{
+		"8080:80":             {tcp("", 8080, 80)},
+		"53:53/udp":           {{HostPort: 53, ContainerPort: 53, Proto: "udp"}},
+		"127.0.0.1:8080:80":   {tcp("127.0.0.1", 8080, 80)},
+		"0.0.0.0:9000:90/tcp": {tcp("", 9000, 90)},
+		// No host port: picked at start.
+		"80":            {tcp("", 0, 80)},
+		"53/udp":        {{ContainerPort: 53, Proto: "udp"}},
+		"127.0.0.1::80": {tcp("127.0.0.1", 0, 80)},
+		"0.0.0.0::80":   {tcp("", 0, 80)},
+		// Ranges, mapped in order.
+		"8000-8002:80-82":      {tcp("", 8000, 80), tcp("", 8001, 81), tcp("", 8002, 82)},
+		"9000-9001":            {tcp("", 0, 9000), tcp("", 0, 9001)},
+		"127.0.0.1::7000-7001": {tcp("127.0.0.1", 0, 7000), tcp("127.0.0.1", 0, 7001)},
+		"5000-5000:6000-6000":  {tcp("", 5000, 6000)},
 	}
 	for in, want := range good {
-		got, err := ParsePort(in)
-		if err != nil || got != want {
-			t.Errorf("ParsePort(%q) = %+v, %v; want %+v", in, got, err, want)
+		got, err := ParsePorts(in)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("ParsePorts(%q) = %+v, %v; want %+v", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"80", "0:80", "8080:0", "70000:80", "8080:80/sctp", "::1:8080:80", "a:b", "1.2.3:80:80", "1:2:3:4"} {
-		if p, err := ParsePort(in); err == nil {
-			t.Errorf("ParsePort(%q) = %+v, want an error", in, p)
+	bad := []string{"", "0", "0:80", "8080:0", "70000:80", "8080:80/sctp", "::1:8080:80", "a:b", "1.2.3:80:80", "1:2:3:4",
+		":80",                      // empty host port without an address
+		"8000-8001:80",             // host range for one container port
+		"8000:80-81",               // and the other way round
+		"8000-8002:80-81",          // lengths differ
+		"82-80", "8000-:80", "-80", // malformed ranges
+		"1.2.3.4:x:80", "65535-65536"}
+	for _, in := range bad {
+		if p, err := ParsePorts(in); err == nil {
+			t.Errorf("ParsePorts(%q) = %+v, want an error", in, p)
 		}
+	}
+	// The whole port space as one range doesn't overflow the loop.
+	if all, err := ParsePorts("1-65535"); err != nil || len(all) != 65535 || all[65534].ContainerPort != 65535 {
+		t.Errorf("1-65535: %d ports, %v", len(all), err)
+	}
+}
+
+func TestPortStrings(t *testing.T) {
+	cases := map[Port]string{
+		{HostPort: 8080, ContainerPort: 80, Proto: "tcp"}:                      "0.0.0.0:8080->80/tcp",
+		{HostIP: "127.0.0.1", HostPort: 5353, ContainerPort: 53, Proto: "udp"}: "127.0.0.1:5353->53/udp",
+		{ContainerPort: 80, Proto: "tcp"}:                                      "80/tcp",
+		{HostIP: "127.0.0.1", ContainerPort: 80, Proto: "tcp"}:                 "127.0.0.1::80/tcp",
+	}
+	for p, want := range cases {
+		if got := p.String(); got != want {
+			t.Errorf("%+v.String() = %q, want %q", p, got, want)
+		}
+	}
+}
+
+func TestExposedPorts(t *testing.T) {
+	got, err := ExposedPorts(map[string]struct{}{
+		"8080/tcp": {}, "53/udp": {}, "80": {}, "7000-7001/TCP": {}, "9/sctp": {},
+	})
+	want := []Port{
+		{ContainerPort: 80, Proto: "tcp"}, {ContainerPort: 7000, Proto: "tcp"}, {ContainerPort: 7001, Proto: "tcp"},
+		{ContainerPort: 8080, Proto: "tcp"}, {ContainerPort: 53, Proto: "udp"},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("ExposedPorts = %+v, %v; want %+v", got, err, want)
+	}
+	if got, err := ExposedPorts(nil); err != nil || len(got) != 0 {
+		t.Errorf("no exposed ports: %+v, %v", got, err)
+	}
+	if _, err := ExposedPorts(map[string]struct{}{"http/tcp": {}}); err == nil {
+		t.Error("a malformed key was accepted")
 	}
 }
 
@@ -43,6 +101,9 @@ func TestPortConflicts(t *testing.T) {
 		{lo8080, other8080, false},
 		{any8080, udp8080, false},
 		{lo8080, lo8080, true},
+		// A port still to be picked claims nothing yet.
+		{Port{ContainerPort: 80, Proto: "tcp"}, Port{ContainerPort: 80, Proto: "tcp"}, false},
+		{Port{ContainerPort: 80, Proto: "tcp"}, any8080, false},
 	}
 	for _, c := range cases {
 		if got := c.a.Conflicts(c.b); got != c.want {

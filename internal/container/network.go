@@ -79,3 +79,13 @@ func (r *Runtime) detachNetwork(c *Container) {
 		_, _ = fmt.Fprintf(os.Stderr, "mcr: release network of %s: %v\n", c.ShortID(), err)
 	}
 }
+
+// PublishedPorts are the container's port mappings as published: with the
+// host ports picked at start while it runs on the bridge, otherwise as
+// configured (a host port of 0 still to be picked).
+func PublishedPorts(c *Container) []netpkg.Port {
+	if c.State.Network != nil && DisplayStatus(c) == Running {
+		return c.State.Network.Ports
+	}
+	return c.Ports
+}
